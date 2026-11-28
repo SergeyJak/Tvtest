@@ -876,6 +876,58 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIn("Buffer warming up", message)
         self.assertEqual(list(manager.active), [first])
 
+    def test_owner_can_reclaim_a_selected_standby_without_breaking_other_cabinets(self):
+        primary = self.store.get(1)["token"]
+        guest = self.configure_backup(2)
+        owner = self.configure_backup(3, PLAYLIST + OTHER.split("\n", 1)[1])
+        manager = self.registry.resolve(owner)[0]
+        first, second, third = manager.order
+        mux, sources = self.registry.failover_for(guest, first)
+        workers = dict(sources)
+        borrowed = workers[3]
+        self.fill_cache(borrowed, "borrowed")
+        guest_url = f"{self.base}/{guest}/channel/{first}/index.m3u8"
+        with urllib.request.urlopen(guest_url, timeout=3) as response:
+            original = response.read().decode()
+        self.assertEqual(mux.source_slot, 3)
+        cached_segment = next(line for line in original.splitlines() if line.endswith(".ts"))
+        self.assertEqual(json.loads(manager.status())["active_streams"], 0)
+        self.assertTrue(borrowed.standby)
+
+        self.fill_cache(workers[2], "guest-home")
+        self.fill_cache(workers[1], "primary-home")
+        self.assertEqual(self.fetch_manifest(primary, first)[0], 200)
+        manager.startup_wait = 3
+
+        for cid in (second, third, second):
+            with ThreadPoolExecutor(max_workers=1) as requests:
+                # MSX clients can open the original URL without a device parameter.
+                url = f"{self.base}/{owner}/channel/{cid}/index.m3u8"
+                pending = requests.submit(self.fetch_tv_url, url)
+                worker = self.wait_for_pending_manifest(manager, cid, pending)
+                self.fill_cache(worker, "owner")
+                status, manifest = pending.result(timeout=2)
+            self.assertEqual(status, 200)
+            segment = next(line for line in manifest.splitlines() if line.endswith(".ts"))
+            with urllib.request.urlopen(self.base + segment, timeout=3) as response:
+                self.assertTrue(response.read().startswith(b"owner"))
+            self.assertEqual(list(manager.active), [cid])
+            self.assertEqual(worker.pending_requests, 0)
+
+        self.assertTrue(borrowed.gateway.stop.is_set())
+        self.assertEqual(manager.stream_limit_denials, 0)
+        with urllib.request.urlopen(self.base + cached_segment, timeout=3) as response:
+            self.assertTrue(response.read().startswith(b"borrowed"))
+        status, manifest = self.fetch_tv_url(guest_url)
+        self.assertEqual(status, 200)
+        self.assertEqual(mux.source_slot, 2)
+        self.assertIn("#EXT-X-DISCONTINUITY", manifest)
+        segment = [line for line in manifest.splitlines() if line.endswith(".ts")][-1]
+        with urllib.request.urlopen(self.base + segment, timeout=3) as response:
+            self.assertTrue(response.read().startswith(b"guest-home"))
+        self.assertEqual(self.fetch_manifest(primary, first)[0], 200)
+        self.assertEqual(self.registry.existing_failover(primary, first).source_slot, 1)
+
     def test_retune_preserves_a_home_worker_serving_another_cabinet(self):
         token = self.configure_backup(2)
         backup_token = self.configure_backup(3)
