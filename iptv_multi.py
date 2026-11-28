@@ -221,10 +221,11 @@ class MultiGateway:
                 return stream
             self.sweep_locked()
             if len(self.active) >= self.max_streams and not standby:
-                # Background CDN mirrors must never block real viewers
-                # from tuning their own TV cabinet to a different channel.
+                # The cabinet owner can reclaim a standby even while a guest
+                # uses it. The guest mux keeps published segments and can
+                # select another source on its next manifest request.
                 disposable = [(sid, item) for sid, item in self.active.items()
-                              if item.standby and item.pending_requests == 0 and item not in protected]
+                              if item.standby and not item.pinned and item.pending_requests == 0]
                 if disposable:
                     sid, old = min(disposable, key=lambda row: row[1].accessed)
                     old.close()
