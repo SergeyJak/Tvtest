@@ -46,7 +46,7 @@ class FailoverMux:
 
     def __init__(self, home_slot: int = 1, *, channel_id: str | None = None,
                  channel_name: str = "VF Теория большого взрыва", first_sequence: int = 1):
-        if home_slot not in (1, 2, 3):
+        if home_slot not in (1, 2, 3, 4):
             raise ValueError("Unknown home cabin")
         self.home_slot = home_slot
         self.channel_id = channel_id

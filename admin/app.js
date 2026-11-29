@@ -307,14 +307,14 @@
   function renderCdnMonitor(data) {
     const rows = Array.isArray(data.multi_cdn) ? data.multi_cdn : [];
     const available = rows.find(isLiveCdn);
-    if (![1, 2, 3].includes(state.cdnHome)) {
+    if (![1, 2, 3, 4].includes(state.cdnHome)) {
       state.cdnHome = available ? Number(available.home_cabinet) : 1;
     }
     const namesForSelector = new Map((data.cabins || []).map(cabin =>
       [Number(cabin.slot), cabin.name || "Кабинет " + cabin.slot]));
     const switcher = $("cdn-cabin-switch");
     switcher.replaceChildren();
-    [1, 2, 3].forEach(slot => {
+    [1, 2, 3, 4].forEach(slot => {
       const button = element("button", "cdn-cabin-button" +
         (state.cdnHome === slot ? " active" : ""),
         namesForSelector.get(slot) || "Кабинет " + slot);
@@ -386,7 +386,7 @@
     text("cdn-monitor-switches", active ? n(active.switches || 0) : "—");
     const sourceContainer = $("cdn-monitor-sources");
     sourceContainer.replaceChildren();
-    [1, 2, 3].forEach(slot => {
+    [1, 2, 3, 4].forEach(slot => {
       const source = sourceItems.find(item => Number(item.cabinet) === slot);
       const selected = streamLive && Number(active?.selected_cabinet) === slot;
       const card = element("div", "cdn-monitor-source" + (selected ? " selected" : ""));

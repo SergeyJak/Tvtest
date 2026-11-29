@@ -777,7 +777,7 @@ def main(argv=None):
                    help="Generated private XMLTV gzip file served at /TOKEN/epg.xml.gz")
     p.add_argument("--playlist-url-env", default=None)
     p.add_argument("--profiles-dir", type=Path, default=Path(".iptv_profiles"),
-                   help="Owner-only persisted three-TV-profile configuration")
+                   help="Owner-only persisted four-TV-profile configuration")
     args = p.parse_args(argv)
     if (args.profiles_dir / "two-streams-per-cabinet.enabled").exists():
         args.max_streams = 2

@@ -271,11 +271,11 @@ class AdminState:
         # Number of active TV cabins currently routed through each source.
         # This exposes distribution to the authenticated administrator,
         # not through any family's public TV playlist token.
-        viewer_load = {str(slot): 0 for slot in (1, 2, 3)}
+        viewer_load = {str(slot): 0 for slot in (1, 2, 3, 4)}
         for report in multi_cdn:
             slot = report.get("selected_cabinet")
             age = report.get("seconds_since_last_probe")
-            if (report.get("tuned", True) and slot in (1, 2, 3)
+            if (report.get("tuned", True) and slot in (1, 2, 3, 4)
                     and isinstance(age, (int, float)) and 0 <= age < 35):
                 viewer_load[str(slot)] += 1
         for report in multi_cdn:
@@ -603,7 +603,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
                             "/admin/api/channels", "/admin/api/tv-links", "/admin/api/history",
                             "/admin/api/stability", "/admin/api/stability/reset", "/admin/api/incidents", "/admin/api/incidents/export",
                             "/admin/api/incidents/clear", "/admin/api/profiles", "/admin/api/viewer-label") and not re.fullmatch(
-                                r"/admin/api/profiles/[123]", path):
+                                r"/admin/api/profiles/[1234]", path):
                 return self.respond(404, b"Not found", "text/plain", head=head)
             if path in ("/admin/", "/admin/app.js", "/admin/style.css"):
                 if self.command not in ("GET", "HEAD"):
@@ -640,7 +640,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
             current = self.cookie()
             if not state.authenticated(current):
                 return self.respond(401, b'{"error":"unauthorized"}', head=head)
-            if re.fullmatch(r"/admin/api/profiles/[123]", path) and self.command == "POST":
+            if re.fullmatch(r"/admin/api/profiles/[1234]", path) and self.command == "POST":
                 try:
                     size = int(self.headers.get("Content-Length", "0"))
                     if not 0 < size <= 4096:
@@ -760,7 +760,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Private TV administration and three profile management")
+    p = argparse.ArgumentParser(description="Private TV administration and four profile management")
     p.add_argument("--playlist", type=Path, default=Path("forgpt.m3u8"))
     p.add_argument("--epg-file", type=Path, default=Path("epg.xml.gz"))
     p.add_argument("--token-file", type=Path, default=Path(".iptv_gateway_token"))

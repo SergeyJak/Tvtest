@@ -98,7 +98,7 @@ class Tuning:
     def diagnostics(self, usage, now):
         mux = self.mux
         sources = {}
-        for slot in (1, 2, 3):
+        for slot in (1, 2, 3, 4):
             state = mux.source_health.get(slot)
             if state is None:
                 sources[slot] = self.unavailable.get(slot, {"state": "WORKER_STOPPED"})
@@ -173,10 +173,10 @@ class ProfileRegistry:
         self.routes = {}
         self.failovers = {}  # (home cabin, channel ID) => isolated virtual HLS timeline
         self.tunings: dict[int, Tuning] = {}
-        self.history = {slot: {} for slot in (1, 2, 3)}
+        self.history = {slot: {} for slot in (1, 2, 3, 4)}
         self.next_sequences = {}  # Resume numbering after the video cache expires.
         self.checkpoints = {slot: ManifestCheckpoint.load(self._checkpoint_path(slot))
-                            for slot in (1, 2, 3)}
+                            for slot in (1, 2, 3, 4)}
         self.closed = False
         self.legacy_detached = False
         self._reload()
@@ -466,6 +466,11 @@ class ProfileRegistry:
             if not route:
                 unavailable[slot] = {"state": "NOT_CONFIGURED"}
                 continue
+            # Cabinet 4 is deliberately isolated during the playback trial.
+            # Never use its subscription as a mirror for the existing TVs.
+            if home == 4 or slot == 4:
+                unavailable[slot] = {"state": "ISOLATED_CABINET"}
+                continue
             manager = route[0]
             matching_id = self._matching_channel_id(owner, manager, wanted)
             if matching_id is None:
@@ -593,7 +598,7 @@ class ProfileRegistry:
             self._prune_failovers(now)
             enabled = not (self.store.directory / "multicdn.disabled").exists()
             viewers = {}
-            load = {slot: 0 for slot in (1, 2, 3)}
+            load = {slot: 0 for slot in (1, 2, 3, 4)}
             for home, tuning in self.tunings.items():
                 mux = tuning.mux
                 if enabled and mux.history and mux.source_slot is not None:

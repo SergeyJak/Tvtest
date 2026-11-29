@@ -1,4 +1,4 @@
-"""Three private, independent TV profiles for a single administration panel.
+"""Four private, independent TV profiles for a single administration panel.
 
 Source URLs and playlist snapshots stay in owner-only VPS files. Public M3U/EPG
 URLs use individual random tokens; only authenticated admins may retrieve them.
@@ -26,9 +26,10 @@ from pathlib import Path
 from iptv_gateway import load_or_create_token, private_playlist_text
 from iptv_healthcheck import UA
 
-PROFILE_COUNT = 3
+PROFILE_SLOTS = (1, 2, 3, 4)
+PROFILE_COUNT = len(PROFILE_SLOTS)
 MAX_SOURCE_SIZE = 2 * 1024 * 1024
-DEFAULT_NAMES = ["Основной", "Профиль 2", "Профиль 3"]
+DEFAULT_NAMES = ["Основной", "Профиль 2", "Профиль 3", "Профиль 4"]
 EPG_PATTERN = re.compile(r"""(?:x-tvg-url|url-tvg)\s*=\s*(["'])(.*?)\1""", re.I)
 
 
@@ -180,20 +181,42 @@ class ProfileStore:
 
     def _init_profiles(self) -> None:
         with self._locked():
-            data = self._read() if self.path.exists() else self._default()
+            existed = self.path.exists()
+            data = self._read(allow_legacy=True) if existed else self._default()
+            changed = not existed
             if "monitor_token" not in data:
                 data["monitor_token"] = secrets.token_urlsafe(32)
-                atomic_private_write(self.path, json.dumps(data, ensure_ascii=False))
+                changed = True
             self.monitor_token = data["monitor_token"]
             if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", self.monitor_token):
                 raise ProfileError("Некорректный ключ мониторинга")
+            if len(data["profiles"]) == 3:
+                # Keep the original rows, provider settings, revisions and tokens
+                # byte-for-byte in a private backup. Serialize startup migration
+                # so gateway/admin/timer cannot create different fourth tokens.
+                backup = self.directory / "profiles.pre-cabinet-4.json"
+                if not backup.exists():
+                    atomic_private_write(backup, self.path.read_bytes())
+                used = {row["token"] for row in data["profiles"]}
+                token = secrets.token_urlsafe(24)
+                while token in used:
+                    token = secrets.token_urlsafe(24)
+                data["profiles"].append({
+                    "slot": 4, "name": DEFAULT_NAMES[3], "token": token,
+                    "source_url": "", "epg_url": "", "revision": 0,
+                    "updated_at": None,
+                })
+                changed = True
+            if changed:
+                atomic_private_write(self.path, json.dumps(data, ensure_ascii=False))
 
-    def _read(self) -> dict:
+    def _read(self, *, allow_legacy=False) -> dict:
         if self.path.is_symlink() or self.path.stat().st_mode & 0o077:
             raise ProfileError("Небезопасные права доступа к профилям")
         data = json.loads(self.path.read_text(encoding="utf-8"))
         rows = data.get("profiles", [])
-        if len(rows) != PROFILE_COUNT or [row.get("slot") for row in rows] != [1, 2, 3]:
+        slots = [row.get("slot") for row in rows]
+        if slots != list(PROFILE_SLOTS) and not (allow_legacy and slots == [1, 2, 3]):
             raise ProfileError("Некорректный файл профилей")
         return data
 
@@ -201,7 +224,7 @@ class ProfileStore:
         return self._read()["profiles"]
 
     def get(self, slot: int) -> dict:
-        if slot not in (1, 2, 3):
+        if slot not in PROFILE_SLOTS:
             raise ProfileError("Профиль не найден")
         return dict(self.all()[slot - 1])
 
@@ -260,7 +283,7 @@ class ProfileStore:
 
     def update(self, slot: int, name: str, playlist_url: str | None = None,
                epg_url: str | None = None) -> tuple[dict, bool]:
-        if slot not in (1, 2, 3):
+        if slot not in PROFILE_SLOTS:
             raise ProfileError("Профиль не найден")
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 50:
             raise ProfileError("Имя должно содержать от 1 до 50 символов")
