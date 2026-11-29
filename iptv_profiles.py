@@ -95,21 +95,31 @@ def download_playlist(url: str, timeout: float = 18) -> str:
     return contents
 
 
+def extract_epg_sources(playlist: str, *, validate: bool = True) -> list[str]:
+    header = playlist.split("\n", 1)[0]
+    sources = []
+    for match in EPG_PATTERN.finditer(header):
+        for value in match.group(2).split(","):
+            source = value.strip()
+            if not source or source in sources:
+                continue
+            try:
+                if validate:
+                    source = validate_source_url(source)
+                else:
+                    parsed = urllib.parse.urlsplit(source)
+                    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                        continue
+            except (ProfileError, ValueError):
+                continue
+            sources.append(source)
+            if len(sources) >= 4:
+                return sources
+    return sources
+
+
 def extract_epg_source(playlist: str, *, validate: bool = True) -> str | None:
-    header = playlist.splitlines()[0] if playlist.splitlines() else ""
-    match = EPG_PATTERN.search(header)
-    if not match:
-        return None
-    source = match.group(2).split(",")[0].strip()
-    if not source:
-        return None
-    if not validate:
-        parsed = urllib.parse.urlsplit(source)
-        return source if parsed.scheme in ("http", "https") and parsed.hostname else None
-    try:
-        return validate_source_url(source)
-    except ProfileError:
-        return None
+    return next(iter(extract_epg_sources(playlist, validate=validate)), None)
 
 
 def atomic_private_write(path: Path, data: str | bytes) -> None:

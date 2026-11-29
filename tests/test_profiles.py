@@ -189,7 +189,7 @@ class ThreeCabinetTests(unittest.TestCase):
         with patch.object(self.store, "guide_source", return_value="https://example.org/guide"), \
              patch("iptv_profile_jobs.validate_source_url", side_effect=lambda url: url), \
              patch("iptv_epg_stream.build_epg",
-                   side_effect=lambda playlist, urls, destination, opts:
+                   side_effect=lambda playlist, urls, destination, opts, **kwargs:
                    Path(destination).write_bytes(b"new-guide")):
             success = run_update(self.store, [2])
         self.assertEqual(success[2], "updated")
@@ -281,6 +281,21 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertNotIn(channels_from_text(PLAYLIST)[0].id, result)
         self.assertTrue(self.store.legacy_epg.is_file())
         self.assertEqual(self.registry.resolve(row["token"])[2], self.store.epg_path(2))
+
+    def test_supplemental_sources_are_deduplicated_and_scoped_to_cabinet(self):
+        from iptv_profile_jobs import supplemental_feeds
+        from iptv_profiles import extract_epg_sources
+        primary = "https://example.org/primary.xml"
+        secondary = "https://example.org/secondary.xml"
+        extra = "https://example.org/extra.xml"
+        playlist = '#EXTM3U x-tvg-url="' + primary + ',' + secondary + ',' + primary + '"\n'
+        self.assertEqual(extract_epg_sources(playlist, validate=False), [primary, secondary])
+        (self.store.directory / "epg-supplements.json").write_text(json.dumps({"2": [extra, secondary]}))
+        self.assertEqual(supplemental_feeds(self.store, 2, {"epg_url": ""}, playlist, primary), [extra, secondary])
+        self.assertEqual(supplemental_feeds(self.store, 3, {"epg_url": ""}, playlist, primary), [secondary])
+        self.assertEqual(supplemental_feeds(self.store, 3, {"epg_url": primary}, playlist, primary), [])
+        with self.assertRaises(ProfileError):
+            supplemental_feeds(self.store, 3, {"epg_url": primary}, playlist, primary, ["/etc/passwd"])
 
     def test_first_profile_switches_source_without_changing_url(self):
         before = self.store.public_profiles("https://tv.example.test")[0]["m3u"]

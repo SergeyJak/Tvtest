@@ -17,12 +17,39 @@ import sys
 import tempfile
 from pathlib import Path
 
-from iptv_profiles import ProfileStore, ProfileError, download_playlist, validate_source_url
+from iptv_profiles import ProfileStore, ProfileError, download_playlist, validate_source_url, extract_epg_sources
 from iptv_gateway import safe_error
 
 
+def supplemental_feeds(store, slot, row, playlist, primary, extra_sources=()):
+    """Only private per-slot configuration or the current playlist can add feeds."""
+    configured = []
+    path = store.directory / "epg-supplements.json"
+    if path.exists():
+        if path.stat().st_size > 32768:
+            raise ProfileError("Invalid supplemental EPG configuration")
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ProfileError("Invalid supplemental EPG configuration")
+        configured = config.get(str(slot), [])
+        if not isinstance(configured, list) or any(not isinstance(url, str) for url in configured):
+            raise ProfileError("Invalid supplemental EPG configuration")
+    discovered = extract_epg_sources(playlist, validate=False) if not row["epg_url"] else []
+    result = []
+    for url in [*configured, *extra_sources, *discovered]:
+        url = url.strip()
+        if url and url != primary and url not in result:
+            # Reject local paths before they can reach the streaming opener.
+            if not url.startswith(("https://", "http://")):
+                raise ProfileError("Supplemental EPG requires public HTTP/HTTPS")
+            result.append(url)
+        if len(result) >= 3:
+            break
+    return result
+
+
 def generate_for_slot(store: ProfileStore, slot: int, *, refresh_m3u: bool = False,
-                      m3u_only: bool = False) -> str:
+                      m3u_only: bool = False, extra_sources=()) -> str:
     from iptv_multi import channels_from_text
     from iptv_epg_stream import build_epg
 
@@ -59,23 +86,27 @@ def generate_for_slot(store: ProfileStore, slot: int, *, refresh_m3u: bool = Fal
         return "no_epg_source"
     validate_source_url(guide_source)
     playlist = source_path.read_text(encoding="utf-8-sig")
+    supplements = supplemental_feeds(store, slot, row, playlist, guide_source, extra_sources)
     fd, temp_name = tempfile.mkstemp(prefix=f".epg-{slot}-", suffix=".gz", dir=store.directory)
     os.close(fd)
     candidate = Path(temp_name)
     try:
         # Streaming generator writes output atomically, with external feed
         # access restricted to explicitly validated source URL.
-        build_epg(playlist, [guide_source], candidate, {})
+        report = build_epg(playlist, [guide_source], candidate, {},
+                           supplemental_sources=supplements, validate_remote=True)
         if store.get(slot)["revision"] != row["revision"]:
             return "changed_during_epg_generation"
         os.replace(candidate, store.epg_path(slot))
+        if isinstance(report, dict):
+            print(json.dumps({"slot": slot, **report}), flush=True)
         return "updated"
     finally:
         candidate.unlink(missing_ok=True)
 
 
 def run_update(store: ProfileStore, slots: list[int], *, refresh_m3u: bool = False,
-               m3u_only: bool = False) -> dict:
+               m3u_only: bool = False, extra_sources=()) -> dict:
     results = {}
     lock_path = store.directory / "epg-update.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -84,7 +115,7 @@ def run_update(store: ProfileStore, slots: list[int], *, refresh_m3u: bool = Fal
         for slot in slots:
             try:
                 results[slot] = generate_for_slot(store, slot, refresh_m3u=refresh_m3u,
-                                                  m3u_only=m3u_only)
+                                                  m3u_only=m3u_only, extra_sources=extra_sources)
             except Exception:
                 # Keep old guide when sources are temporarily down; never
                 # include URLs, upstream HTTP exceptions or credentials in logs.
@@ -121,16 +152,22 @@ def main():
     p.add_argument("--legacy-token-file", type=Path, default=Path(".iptv_gateway_token"))
     p.add_argument("--legacy-epg", type=Path, default=Path("epg.xml.gz"))
     p.add_argument("--slot", type=int, choices=(1, 2, 3))
+    p.add_argument("--extra-epg-source", action="append", default=[],
+                   help="One-time supplementary XMLTV URL (repeat up to three)")
     p.add_argument("--refresh-m3u", action="store_true")
     p.add_argument("--m3u-only", action="store_true",
                    help="Refresh source URLs without downloading or rebuilding XMLTV EPG")
     args = p.parse_args()
+    if len(args.extra_epg_source) > 3:
+        p.error("At most three extra EPG sources")
+    if args.m3u_only and args.extra_epg_source:
+        p.error("Extra EPG sources require guide generation")
     if args.m3u_only and not args.refresh_m3u:
         p.error("--m3u-only requires --refresh-m3u")
     store = ProfileStore(args.profiles_dir, args.legacy_playlist,
                          args.legacy_epg, args.legacy_token_file)
     result = run_update(store, [args.slot] if args.slot else [1, 2, 3],
-                        refresh_m3u=args.refresh_m3u, m3u_only=args.m3u_only)
+                        refresh_m3u=args.refresh_m3u, m3u_only=args.m3u_only, extra_sources=args.extra_epg_source)
     # Output contains only numeric slot IDs and generic status codes.
     print(json.dumps(result))
     return 1 if "failed" in result.values() else 0

@@ -116,6 +116,47 @@ class StreamingEpgTests(unittest.TestCase):
                 self.assertEqual(report["channels_with_icons"], 0)
                 self.assertIsNone(ET.parse(output).find("channel/icon"))
 
+    def test_supplemental_preserves_schedule_and_enriches_equivalent_timezones(self):
+        playlist = """#EXTM3U
+#EXTINF:-1 tvg-id="primary",Россия 24 HD
+https://example.invalid/a
+#EXTINF:-1,ТВ 3
+https://example.invalid/b
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            first, extra, output = tmp / "first.xml", tmp / "extra.xml", tmp / "out.xml"
+            first.write_text('<tv><programme channel="primary" start="20261122080000 +0000" '
+                             'stop="20261122090000 +0000"><title>Новости</title></programme></tv>')
+            extra.write_text("""<tv><channel id="other"><display-name>Россия 24</display-name></channel>
+<channel id="new"><display-name>ТВ 3</display-name></channel>
+<programme channel="other" start="20261122100000 +0200" stop="20261122110000 +0200"><title>Новости</title><desc>Details</desc></programme>
+<programme channel="other" start="20261122110000 +0200" stop="20261122120000 +0200"><title>Untrusted schedule</title></programme>
+<programme channel="new" start="20261122080000 +0000" stop="20261122090000 +0000"><title>New channel</title></programme>
+</tv>""")
+            report = build_epg(playlist, [str(first)], output, supplemental_sources=[str(extra)])
+            self.assertEqual(report["channels_with_epg"], 2)
+            self.assertEqual(report["supplemental_channels_added"], 1)
+            self.assertEqual(report["descriptions_enriched"], 1)
+            self.assertEqual(report["supplemental_sources_failed"], 0)
+            listings = ET.parse(output).findall("programme")
+            self.assertEqual([p.findtext("title") for p in listings], ["Новости", "New channel"])
+            self.assertEqual(listings[0].get("start"), "20261122080000 +0000")
+            self.assertEqual(listings[0].findtext("desc"), "Details")
+
+    def test_broken_supplemental_rolls_back_partial_updates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            first, extra, output = tmp / "first.xml", tmp / "extra.xml", tmp / "out.xml"
+            first.write_bytes(guide())
+            extra.write_bytes(guide().replace(b'</title>', b'</title><desc>Discard me</desc>')[:-5])
+            report = build_epg(PLAYLIST, [str(first)], output, supplemental_sources=[str(extra)])
+            self.assertEqual(report["programmes"], 2)
+            self.assertEqual(report["descriptions_enriched"], 0)
+            self.assertEqual(report["programmes_with_descriptions"], 0)
+            self.assertEqual(report["supplemental_sources_failed"], 1)
+            self.assertIsNone(ET.parse(output).find("programme/desc"))
+
     def test_invalid_guide_never_overwrites_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:
             tmp = Path(folder)
