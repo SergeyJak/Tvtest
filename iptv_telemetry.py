@@ -111,9 +111,8 @@ def _read_or_create_secret(path: Path) -> bytes:
 
 
 def viewing_slot(channel: str) -> int:
-    if channel.startswith("p2:"):
-        return 2
-    return 3 if channel.startswith("p3:") else 1
+    match = re.match(r"^p([234]):", channel)
+    return int(match[1]) if match else 1
 
 
 def incident_row(row):
@@ -126,7 +125,7 @@ def incident_row(row):
 def query_viewing(path: Path, days: int = 7, slot: int = 0, channel: str = "",
                   session: int = 0, page: int = 0, rank_page: int | None = None,
                   recent_page: int | None = None) -> dict:
-    if days not in (1, 7, 30) or slot not in (0, 1, 2, 3):
+    if days not in (1, 7, 30) or slot not in (0, 1, 2, 3, 4):
         raise ValueError("Unsupported history filter")
     if (not 0 <= session < 2**63 or not 0 <= page <= MAX_EVENTS or len(channel) > 128
             or ((session or page) and not channel)
@@ -144,7 +143,7 @@ def query_viewing(path: Path, days: int = 7, slot: int = 0, channel: str = "",
               "recent_limit": 100 if recent_page is None else 12, "recent_offset": (recent_page or 0) * 12}
     where = "last_seen >= :cutoff"
     if slot == 1:
-        where += " AND channel_id NOT GLOB 'p[23]:*'"
+        where += " AND channel_id NOT GLOB 'p[234]:*'"
     elif slot:
         where += " AND channel_id GLOB :prefix"
     # Several devices can watch the same stream during overlapping intervals.
@@ -344,7 +343,7 @@ def record_delivery(db, cid, viewer, ts, kind, observation):
 
 
 def query_stability(path, days=1, slot=0):
-    if days not in (1, 7, 30) or slot not in (0, 1, 2, 3):
+    if days not in (1, 7, 30) or slot not in (0, 1, 2, 3, 4):
         raise ValueError("Unsupported stability period")
     empty = {"available": False, "live": [], "channels": [], "episodes": []}
     if not path.is_file():
@@ -388,7 +387,7 @@ def query_stability(path, days=1, slot=0):
                 GROUP BY channel_id ORDER BY episodes DESC,errors DESC,channel_id""", (cutoff,cutoff,cutoff))]
         scope = ""
         if slot:
-            scope = (" AND channel_id NOT GLOB 'p[23]:*'" if slot == 1 else
+            scope = (" AND channel_id NOT GLOB 'p[234]:*'" if slot == 1 else
                      f" AND channel_id GLOB 'p{slot}:*'")
             live = [r for r in live if viewing_slot(r["channel_id"]) == slot]
             channels = [r for r in channels if viewing_slot(r["channel_id"]) == slot]
