@@ -7,6 +7,10 @@ never holds the entire source feed, programme catalogue or output in RAM.
 from __future__ import annotations
 
 import gzip
+import copy
+import re
+import unicodedata
+from urllib.parse import urlsplit
 import os
 import sqlite3
 import tempfile
@@ -79,6 +83,48 @@ def normalize(name: str) -> str:
     return re.sub(r"[^\w]+", "", name)
 
 
+def description_present(programme):
+    return any("".join(node.itertext()).strip() for node in programme.findall("desc"))
+
+
+def enrich_programme(original, incoming):
+    """Never replace the winning schedule or borrow metadata from a different show."""
+    def title(node):
+        return unicodedata.normalize("NFKC", " ".join((node.findtext("title") or "").split())).casefold()
+    if (not original.get("stop") or original.get("stop") != incoming.get("stop")
+            or original.get("start") != incoming.get("start")
+            or not title(original) or title(original) != title(incoming)):
+        return False
+    if description_present(original) or not description_present(incoming):
+        return False
+    for node in original.findall("desc"):
+        original.remove(node)
+    # Insert before later XMLTV metadata, preserving the existing winning listing.
+    children = list(original)
+    position = max((i + 1 for i, child in enumerate(children)
+                    if child.tag in ("title", "sub-title")), default=0)
+    for node in incoming.findall("desc"):
+        if "".join(node.itertext()).strip():
+            original.insert(position, copy.deepcopy(node))
+            position += 1
+    return True
+
+
+def safe_icon(node):
+    for icon in node.findall("icon"):
+        src = icon.get("src", "")
+        if len(src) > 2048 or re.search(r"[{}|\s]", src):
+            continue
+        try:
+            url = urlsplit(src)
+            if (url.scheme == "https" and url.hostname and not url.username
+                    and not url.password and not url.query and not url.fragment):
+                return src
+        except ValueError:
+            continue
+    return None
+
+
 def build_epg(playlist: str, sources: list[str], output: Path,
               aliases: dict[str, str] | None = None) -> dict:
     """Write an atomic XMLTV/XMLTV.gz guide; preserve old file on failure."""
@@ -129,6 +175,9 @@ def build_epg(playlist: str, sources: list[str], output: Path,
     best_fallback: dict[str, int] = {}
     programmes = 0
     scanned = 0
+    enriched = 0
+    descriptions = 0
+    icons = {}
 
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".epg-build-") as folder:
         temp = Path(folder)
@@ -137,92 +186,117 @@ def build_epg(playlist: str, sources: list[str], output: Path,
             db.execute("PRAGMA journal_mode=OFF")
             db.execute("PRAGMA synchronous=OFF")
             db.execute("PRAGMA cache_size=-4096")
-            db.execute("CREATE TABLE seen (channel TEXT NOT NULL, start TEXT NOT NULL, "
-                       "PRIMARY KEY (channel, start)) WITHOUT ROWID")
+            db.execute("""CREATE TABLE seen (
+                channel TEXT NOT NULL, start TEXT NOT NULL, programme BLOB NOT NULL,
+                described INTEGER NOT NULL, UNIQUE (channel, start)
+            )""")
             db.execute("""CREATE TABLE fallback (
                 channel TEXT NOT NULL, priority INTEGER NOT NULL, start TEXT NOT NULL,
-                programme BLOB NOT NULL, PRIMARY KEY (channel, priority, start)
+                programme BLOB NOT NULL, described INTEGER NOT NULL, PRIMARY KEY (channel, priority, start)
             ) WITHOUT ROWID""")
+            # Keep winning listings on disk until all sources have been examined.
+            # This lets later identical broadcasts fill missing metadata without changing priority.
+            for index, source in enumerate(sources, start=1):
+                print(f"Streaming EPG {index}/{len(sources)}...", flush=True)
+                source_ids = {}
+                root = None
+                with open_epg(source) as stream:
+                    for event, item in ET.iterparse(stream, events=("start", "end")):
+                        if root is None and event == "start":
+                            root = item
+                            if root.tag != "tv":
+                                raise ValueError("Not an XMLTV guide")
+                        if event != "end":
+                            continue
+                        if item.tag == "channel":
+                            source_id = item.get("id", "")
+                            if source_id not in source_ids:
+                                source_ids[source_id] = candidates_for(
+                                    source_id, [el.text or "" for el in item.findall("display-name")]
+                                )
+                            icon = safe_icon(item)
+                            if icon:
+                                for channel_id, priority in source_ids[source_id]:
+                                    # Do not attach a guessed regional logo to an exact channel.
+                                    if priority == direct_match:
+                                        icons.setdefault(channel_id, icon)
+                            item.clear()
+                            root.clear()
+                        elif item.tag == "programme":
+                            scanned += 1
+                            source_id = item.get("channel", "")
+                            if source_id not in source_ids:
+                                source_ids[source_id] = candidates_for(source_id)
+                            candidates = source_ids[source_id]
+                            start = item.get("start")
+                            if start and item.findtext("title") and candidates:
+                                described = int(description_present(item))
+                                for channel_id, priority in candidates:
+                                    item.set("channel", channel_id)
+                                    blob = ET.tostring(item, encoding="utf-8")
+                                    if priority == direct_match:
+                                        row = db.execute(
+                                            "INSERT OR IGNORE INTO seen(channel,start,programme,described) VALUES(?,?,?,?)",
+                                            (channel_id, start, blob, described))
+                                        if row.rowcount:
+                                            programmes += 1
+                                            matched.add(channel_id)
+                                        elif described:
+                                            previous = db.execute(
+                                                "SELECT programme FROM seen WHERE channel=? AND start=? AND described=0",
+                                                (channel_id, start)).fetchone()
+                                            if previous:
+                                                winner = ET.fromstring(previous[0])
+                                                if enrich_programme(winner, item):
+                                                    db.execute("UPDATE seen SET programme=?,described=1 WHERE channel=? AND start=?",
+                                                               (ET.tostring(winner, encoding="utf-8"), channel_id, start))
+                                                    enriched += 1
+                                    elif (channel_id not in matched
+                                          and priority >= best_fallback.get(channel_id, alternate_match)):
+                                        row = db.execute("INSERT OR IGNORE INTO fallback VALUES(?,?,?,?,?)",
+                                                         (channel_id, priority, start, blob, described))
+                                        if not row.rowcount and described:
+                                            previous = db.execute(
+                                                "SELECT programme FROM fallback WHERE channel=? AND priority=? AND start=? AND described=0",
+                                                (channel_id, priority, start)).fetchone()
+                                            if previous:
+                                                winner = ET.fromstring(previous[0])
+                                                if enrich_programme(winner, item):
+                                                    db.execute("UPDATE fallback SET programme=?,described=2 WHERE channel=? AND priority=? AND start=?",
+                                                               (ET.tostring(winner, encoding="utf-8"), channel_id, priority, start))
+                                        best_fallback[channel_id] = priority
+                            item.clear()
+                            root.clear()
+                            if scanned % 25000 == 0:
+                                db.commit()
+                                print(f"Scanned {scanned:,} listings; matched {programmes:,}", flush=True)
+                db.commit()
+
             with (temp / "epg.tmp").open("wb") as raw:
-                if output.name.endswith(".gz"):
-                    writer = gzip.GzipFile(filename="", fileobj=raw, mode="wb",
-                                           compresslevel=5, mtime=0)
-                else:
-                    writer = raw
+                writer = (gzip.GzipFile(filename="", fileobj=raw, mode="wb", compresslevel=5, mtime=0)
+                          if output.name.endswith(".gz") else raw)
                 try:
                     writer.write(b'<?xml version="1.0" encoding="utf-8"?>\n')
                     writer.write(b'<tv generator-info-name="Tvtest EPG merger">\n')
-                    # Declaring channels without programmes is valid XMLTV.
-                    # Keep this as a streaming operation before listings arrive.
                     for channel in channels:
                         node = ET.Element("channel", {"id": channel.id})
                         ET.SubElement(node, "display-name").text = channel.name
+                        if channel.id in icons:
+                            ET.SubElement(node, "icon", {"src": icons[channel.id]})
                         writer.write(ET.tostring(node, encoding="utf-8") + b"\n")
-
-                    for index, source in enumerate(sources, start=1):
-                        print(f"Streaming EPG {index}/{len(sources)}...", flush=True)
-                        source_ids = {}
-                        root = None
-                        with open_epg(source) as stream:
-                            for event, item in ET.iterparse(stream, events=("start", "end")):
-                                if root is None and event == "start":
-                                    root = item
-                                    if root.tag != "tv":
-                                        raise ValueError("Not an XMLTV guide")
-                                if event != "end":
-                                    continue
-                                if item.tag == "channel":
-                                    source_id = item.get("id", "")
-                                    if source_id not in source_ids:
-                                        source_ids[source_id] = candidates_for(
-                                            source_id, [el.text or "" for el in item.findall("display-name")]
-                                        )
-                                    item.clear()
-                                    root.clear()
-                                elif item.tag == "programme":
-                                    scanned += 1
-                                    source_id = item.get("channel", "")
-                                    if source_id not in source_ids:
-                                        # Some feeds omit a <channel> declaration.
-                                        source_ids[source_id] = candidates_for(source_id)
-                                    candidates = source_ids[source_id]
-                                    start = item.get("start")
-                                    if start and item.findtext("title") and candidates:
-                                        for channel_id, priority in candidates:
-                                            if priority == direct_match:
-                                                row = db.execute(
-                                                    "INSERT OR IGNORE INTO seen(channel,start) VALUES(?,?)",
-                                                    (channel_id, start)
-                                                )
-                                                if row.rowcount:
-                                                    item.set("channel", channel_id)
-                                                    writer.write(ET.tostring(item, encoding="utf-8") + b"\n")
-                                                    programmes += 1
-                                                    matched.add(channel_id)
-                                            elif (channel_id not in matched
-                                                  and priority >= best_fallback.get(channel_id, alternate_match)):
-                                                # A stronger match may appear later in this or another feed.
-                                                item.set("channel", channel_id)
-                                                db.execute("INSERT OR IGNORE INTO fallback VALUES(?,?,?,?)",
-                                                           (channel_id, priority, start,
-                                                            ET.tostring(item, encoding="utf-8")))
-                                                best_fallback[channel_id] = priority
-                                    item.clear()
-                                    root.clear()
-                                    if scanned % 25000 == 0:
-                                        db.commit()
-                                        print(f"Scanned {scanned:,} listings; "
-                                              f"matched {programmes:,}", flush=True)
-                        db.commit()
+                    for programme, described in db.execute("SELECT programme,described FROM seen ORDER BY rowid"):
+                        writer.write(programme + b"\n")
+                        descriptions += bool(described)
                     for channel_id, priority in best_fallback.items():
                         if channel_id in matched:
                             continue
-                        for (programme,) in db.execute(
-                            "SELECT programme FROM fallback WHERE channel=? AND priority=? ORDER BY start",
-                            (channel_id, priority)
-                        ):
+                        for programme, described in db.execute(
+                            "SELECT programme,described FROM fallback WHERE channel=? AND priority=? ORDER BY start",
+                            (channel_id, priority)):
                             writer.write(programme + b"\n")
                             programmes += 1
+                            descriptions += bool(described)
+                            enriched += described == 2
                         matched.add(channel_id)
                     writer.write(b"</tv>\n")
                 finally:
@@ -241,4 +315,7 @@ def build_epg(playlist: str, sources: list[str], output: Path,
         "channels_with_epg": len(matched),
         "programmes": programmes,
         "scanned_programmes": scanned,
+        "programmes_with_descriptions": descriptions,
+        "descriptions_enriched": enriched,
+        "channels_with_icons": len(icons),
     }
