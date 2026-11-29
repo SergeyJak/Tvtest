@@ -95,7 +95,7 @@ def normalize(name: str) -> str:
     name = QUALITY.sub(" ", name)
     # Keep the sign of a numeric offset. Never merge +2, -2 or plain 2.
     name = TIMESHIFT.sub(lambda m: "+" if m[1] == "+" else "-", name)
-    name = re.sub(r"[+\-−](?!\d)", " ", name)
+    name = re.sub(r"[\-−](?!\d)", " ", name)
     return re.sub(r"[^\w+\-]+", "", name)
 
 
@@ -194,6 +194,8 @@ def build_epg(playlist: str, sources: list[str], output: Path,
         name_matches = [by_name[name] for name in dict.fromkeys(names) if name and name in by_name]
         legacy = name_matches[0] if name_matches else ()
         if any({c.id for c in group} != {c.id for c in legacy} for group in name_matches[1:]):
+            if not exact:
+                return []
             legacy = ()
         if exact or legacy:
             candidates = {channel.id: direct_match for channel in exact}
