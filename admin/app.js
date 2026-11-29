@@ -172,20 +172,66 @@
     const card = $("cdn-pilot-panel");
     const sessions = (data.multi_cdn || []).filter(isLiveCdn)
       .sort((a, b) => a.home_cabinet - b.home_cabinet);
-    card.hidden = sessions.length === 0;
-    text("cdn-viewer-count", "Телевизоров (оценка) · " + n(sessions.reduce((count, session) => count + (session.viewer_count || 1), 0)));
     const target = $("cdn-sources");
     target.replaceChildren();
+    card.hidden = false;
     const names = new Map((data.cabins || []).map(cabin => [cabin.slot, cabin.name]));
-    sessions.forEach(session => {
+    const items = sessions.flatMap(session => {
+      const devices = session.viewer_devices || [];
+      return (devices.length ? devices : [null]).map(device => ({session, device}));
+    });
+    const exact = items.length > 0 && items.every(item => item.device?.identified);
+    text("cdn-viewer-count", !data.gateway_online ? "Нет данных" :
+      "Телевизоров" + (exact ? "" : " (оценка)") + " · " + n(items.length));
+    text("viewer-summary", !data.gateway_online ? "Шлюз недоступен" :
+      "CDN-кабинетов: " + n(names.size) + " · Входящих потоков: " +
+      n(data.active_streams) + (data.max_streams != null ? " / " + n(data.max_streams) : ""));
+    if (!items.length) {
+      target.append(element("div", "empty-state", data.gateway_online ?
+        "Нет активных HLS-сессий Multi-CDN." : "Текущие просмотры неизвестны."));
+      return;
+    }
+    const totals = new Map(), counters = new Map();
+    items.forEach(({session}) => totals.set(session.home_cabinet,
+      (totals.get(session.home_cabinet) || 0) + 1));
+    items.forEach(({session, device}) => {
+      const home = session.home_cabinet;
+      const cabin = session.home_name || names.get(home) || "Кабинет " + home;
+      const index = (counters.get(home) || 0) + 1;
+      counters.set(home, index);
+      const fallback = totals.get(home) > 1 ? cabin + " " + index : cabin;
+      const tile = element("div", "viewer-tile");
       const row = element("button", "cdn-source cdn-session");
       row.type = "button";
-      row.dataset.home = session.home_cabinet;
-      const source = session.selected_cabinet;
-      row.append(element("span", "cdn-source-note", session.home_name || "Кабинет " + session.home_cabinet),
+      row.dataset.home = home;
+      row.dataset.channel = session.channel_id || "";
+      const selected = session.selected_cabinet;
+      const source = (session.sources || []).find(item => item.cabinet === selected);
+      row.append(element("span", "viewer-name", device?.name || fallback),
         element("strong", "", session.channel),
-        element("span", "cdn-source-note", source ? "Источник · " + (names.get(source) || "Кабинет " + source) : "Прогрев"));
-      target.append(row);
+        element("span", "cdn-source-note", "Кабинет · " + cabin),
+        element("span", "cdn-source-note", selected ?
+          "CDN · " + (names.get(selected) || "Кабинет " + selected) : "CDN · Прогрев"));
+      const health = source?.fresh === true ? "В эфире" :
+        source?.ready ? "Проверка источника" : "Буферизация";
+      const facts = element("div", "viewer-facts");
+      facts.append(element("span", "stream-state " + (source?.fresh === true ? "" : "warn"), health));
+      if (source?.buffer_seconds != null)
+        facts.append(element("span", "cdn-source-note", "Буфер CDN " + duration(source.buffer_seconds)));
+      if (source?.errors != null)
+        facts.append(element("span", "cdn-source-note", "Ошибок CDN: " + n(source.errors)));
+      row.append(facts);
+      if (device && !device.identified)
+        row.append(element("span", "cdn-source-note", "Устройство определено приблизительно"));
+      tile.append(row);
+      if (device?.id) {
+        const rename = element("button", "viewer-rename", "Переименовать");
+        rename.type = "button";
+        rename.dataset.viewer = device.id;
+        rename.dataset.name = device.name || fallback;
+        tile.append(rename);
+      }
+      target.append(tile);
     });
   }
   function availableReserve(report, source) {
@@ -1194,11 +1240,26 @@
       renderCdnMonitor(state.overview);
     }
   });
-  $("cdn-sources").addEventListener("click", event => {
+  $("cdn-sources").addEventListener("click", async event => {
+    const rename = event.target.closest("button[data-viewer]");
+    if (rename) {
+      const name = window.prompt("Имя телевизора (до 50 символов; пустое имя сбрасывает название)", rename.dataset.name);
+      if (name === null) return;
+      if (name.trim().length > 50) { window.alert("Максимум 50 символов"); return; }
+      rename.disabled = true;
+      try {
+        await api("viewer-label", {method:"POST", headers:{"Content-Type":"application/json",
+          "X-Requested-With":"XMLHttpRequest"}, body:JSON.stringify({id:rename.dataset.viewer, name})});
+        await refresh(true);
+      } catch (error) { window.alert(error.message); }
+      finally { rename.disabled = false; }
+      return;
+    }
     const button = event.target.closest("button[data-home]");
     if (!button || !state.overview) return;
     state.cdnHome = Number(button.dataset.home);
-    delete state.cdnChannelByHome[state.cdnHome];
+    if (button.dataset.channel) state.cdnChannelByHome[state.cdnHome] = button.dataset.channel;
+    else delete state.cdnChannelByHome[state.cdnHome];
     view("cdn");
     renderCdnMonitor(state.overview);
   });

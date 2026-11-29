@@ -51,7 +51,7 @@ class MultiViewUiTests(unittest.TestCase):
             page.goto(f"http://127.0.0.1:{server.server_port}/admin/")
             page.locator("#password").fill(state.password)
             page.locator("#login-button").click()
-            cards = page.locator("#cdn-sources button")
+            cards = page.locator("#cdn-sources .cdn-session")
             expect(cards).to_have_count(3)
             for slot, channel in enumerate(("Channel A", "Channel A", "Channel B"), start=1):
                 card = page.locator(f"#cdn-sources button[data-home='{slot}']")
@@ -75,5 +75,42 @@ class MultiViewUiTests(unittest.TestCase):
             expect(page.locator("#connection-error")).to_be_hidden()
             expect(page.locator("#cdn-monitor-selected")).to_have_text("TV 2")
             expect(page.locator(".cdn-cabin-online")).to_have_count(3)
+            self.assertEqual(errors, [])
+            browser.close()
+
+    def test_shared_cabinet_cards_rename_and_open_the_correct_channel(self):
+        fixture = test_profiles.ThreeCabinetTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        token = fixture.enable_primary_multi_output()
+        first, second = fixture.base_manager.order
+        for cid, device in ((first, "parents"), (second, "mine"), (first, "third")):
+            fixture.fill_cache(fixture.base_manager.start(cid), "local-video")
+            self.assertEqual(fixture.fetch_manifest(token, cid, device)[0], 200)
+        state = fixture.admin_state()
+        state.password = "local-ui-test-password-for-login"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_admin_handler(state, secure_cookies=False))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        with sync_playwright() as playwright:
+            chrome = shutil.which("chromium") or shutil.which("google-chrome")
+            browser = playwright.chromium.launch(executable_path=chrome)
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(f"http://127.0.0.1:{server.server_port}/admin/")
+            page.locator("#password").fill(state.password)
+            page.locator("#login-button").click()
+            expect(page.locator("#cdn-sources .cdn-session")).to_have_count(3)
+            expect(page.locator("#cdn-viewer-count")).to_have_text("Телевизоров · 3")
+            expect(page.locator("#viewer-summary")).to_contain_text("Входящих потоков: 2")
+            tile = page.locator(f'.viewer-tile:has(button[data-channel="{second}"])')
+            expect(tile).to_contain_text("Channel B")
+            page.once("dialog", lambda dialog: dialog.accept("Мой телевизор"))
+            tile.locator(".viewer-rename").click()
+            expect(tile.locator(".viewer-name")).to_have_text("Мой телевизор")
+            tile.locator(".cdn-session").click()
+            expect(page.locator("#cdn-channel-help")).to_contain_text("Сейчас смотрят: Channel B")
             self.assertEqual(errors, [])
             browser.close()

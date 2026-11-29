@@ -102,6 +102,40 @@ class AdminTests(unittest.TestCase):
         with self.request("/admin/api/session") as response:
             self.assertEqual(response.status, 200)
 
+    def test_viewer_rename_requires_auth_and_csrf_header_and_valid_id(self):
+        viewer = "a" * 24
+        payload = json.dumps({"id": viewer, "name": "Родители"}).encode()
+        url = self.url + "/admin/api/viewer-label"
+
+        def post(body=payload, csrf=True):
+            headers = {"Content-Type": "application/json"}
+            if csrf:
+                headers["X-Requested-With"] = "XMLHttpRequest"
+            return self.opener.open(urllib.request.Request(url, data=body, headers=headers), timeout=4)
+
+        for expected, csrf in ((401, True),):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                post(csrf=csrf)
+            self.assertEqual(error.exception.code, expected)
+            error.exception.close()
+        self.login().close()
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            post(csrf=False)
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            post(json.dumps({"id": "../profiles.json", "name": "Bad"}).encode())
+        self.assertEqual(error.exception.code, 400)
+        error.exception.close()
+        with post() as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.state._viewer_labels(), {viewer: "Родители"})
+        path = self.state.profiles.directory / "viewer-labels.json"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with post(json.dumps({"id": viewer, "name": ""}).encode()) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.state._viewer_labels(), {})
+
     def test_sanitized_dashboard_and_channel_search_metadata(self):
         self.login().close()
         deadline = time.monotonic() + 3

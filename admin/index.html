@@ -65,13 +65,14 @@
 
           <div class="metrics">
             <article class="metric"><div class="metric-top">Каналы <span>▤</span></div><div class="metric-number" id="metric-channels">—</div><div class="metric-caption">В текущем плейлисте</div></article>
-            <article class="metric"><div class="metric-top">Потоки CDN <span>◉</span></div><div class="metric-number"><span id="metric-streams">—</span><span class="metric-suffix" id="metric-capacity"></span></div><div class="metric-caption">Включая фоновые резервы</div></article>
+            <article class="metric"><div class="metric-top">Входящие потоки CDN <span>◉</span></div><div class="metric-number"><span id="metric-streams">—</span><span class="metric-suffix" id="metric-capacity"></span></div><div class="metric-caption">Включая фоновые резервы</div></article>
             <article class="metric"><div class="metric-top">EPG покрытие <span>▦</span></div><div class="metric-number" id="metric-coverage">—</div><div class="metric-caption" id="metric-coverage-sub">Получаем телепрограмму</div></article>
             <article class="metric"><div class="metric-top">Телепрограмма <span>≋</span></div><div class="metric-number" id="metric-programmes">—</div><div class="metric-caption">Передач в XMLTV</div></article>
           </div>
 
           <article class="panel cdn-panel" id="cdn-pilot-panel" hidden>
             <div class="panel-heading"><h2>Сейчас смотрят</h2><span class="resource-refresh" id="cdn-viewer-count"></span></div>
+            <div id="viewer-summary" class="cdn-source-note"></div>
             <div class="cdn-sources" id="cdn-sources"></div>
           </article>
 

@@ -30,7 +30,7 @@ from pathlib import Path
 
 from iptv_multi import channels_from_text
 from iptv_resource_monitor import ResourceSampler
-from iptv_profiles import ProfileStore, ProfileError
+from iptv_profiles import ProfileStore, ProfileError, atomic_private_write
 from iptv_telemetry import query_stability, viewing_slot, query_viewing, query_incidents, export_incident_rows, clear_incidents, reset_stability
 
 ASSETS = Path(__file__).resolve().parent / "admin"
@@ -330,12 +330,48 @@ class AdminState:
             with self.lock:
                 self.sessions.pop(hashlib.sha256(value.encode()).hexdigest(), None)
 
+    def _viewer_labels(self):
+        path = self.profiles.directory / "viewer-labels.json"
+        try:
+            if path.stat().st_size > 131072:
+                return {}
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {key: value for key, value in data.items()
+                        if re.fullmatch(r"[0-9a-f]{24}", key)
+                        and isinstance(value, str) and 0 < len(value) <= 50}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def rename_viewer(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid viewer")
+        viewer, name = payload.get("id"), payload.get("name")
+        if (not isinstance(viewer, str) or not re.fullmatch(r"[0-9a-f]{24}", viewer)
+                or not isinstance(name, str) or len(name.strip()) > 50
+                or any(ord(c) < 32 for c in name)):
+            raise ValueError("Invalid viewer")
+        name = name.strip()
+        with self.lock:
+            labels = self._viewer_labels()
+            if name:
+                if viewer not in labels and len(labels) >= 256:
+                    raise ValueError("Too many viewer labels")
+                labels[viewer] = name
+            else:
+                labels.pop(viewer, None)
+            atomic_private_write(self.profiles.directory / "viewer-labels.json",
+                                 json.dumps(labels, ensure_ascii=False))
+        return {"ok": True}
+
     def overview(self) -> dict:
         guide = self.epg.snapshot()
         channels = self.channels()
         status = self.gateway_status()
         covered = guide["covered_ids"]
         active = []
+        labels = self._viewer_labels()
         resources = self.resource_sampler.snapshot()
         if isinstance(status, dict):
             for stream in status.get("streams", []):
@@ -362,7 +398,12 @@ class AdminState:
             "cached_mib": round(sum(float(row.get("cached_mib") or 0) for row in active), 1),
             "stalled_streams": sum(1 for row in active if row.get("stalled")),
             "cabins": status.get("cabins", []) if status else [],
-            "multi_cdn": status.get("multi_cdn", []) if status else [],
+            "multi_cdn": [
+                dict(report, viewer_devices=[
+                    dict(device, name=labels.get(device["id"]))
+                    for device in report.get("viewer_devices", [])
+                ]) for report in status.get("multi_cdn", [])
+            ] if status else [],
             "multi_cdn_diagnostics": status.get("multi_cdn_diagnostics") if status else None,
             "multi_cdn_diagnostics_by_cabin": (
                 status.get("multi_cdn_diagnostics_by_cabin", {}) if status else {}),
@@ -561,7 +602,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
                             "/admin/api/logout", "/admin/api/overview",
                             "/admin/api/channels", "/admin/api/tv-links", "/admin/api/history",
                             "/admin/api/stability", "/admin/api/stability/reset", "/admin/api/incidents", "/admin/api/incidents/export",
-                            "/admin/api/incidents/clear", "/admin/api/profiles") and not re.fullmatch(
+                            "/admin/api/incidents/clear", "/admin/api/profiles", "/admin/api/viewer-label") and not re.fullmatch(
                                 r"/admin/api/profiles/[123]", path):
                 return self.respond(404, b"Not found", "text/plain", head=head)
             if path in ("/admin/", "/admin/app.js", "/admin/style.css"):
@@ -611,6 +652,21 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
                     message = str(exc) if isinstance(exc, ProfileError) else "Некорректные данные"
                     return self.respond(400, json.dumps({"error": message}, ensure_ascii=False).encode("utf-8"), head=head)
                 return self.respond(200, json.dumps(result, ensure_ascii=False).encode("utf-8"), head=head)
+            if path == "/admin/api/viewer-label":
+                if self.command != "POST":
+                    return self.respond(405, b"", head=head)
+                if self.headers.get("X-Requested-With") != "XMLHttpRequest":
+                    return self.respond(403, b'{"error":"forbidden"}', head=head)
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 1024:
+                        raise ValueError("Invalid body size")
+                    result = state.rename_viewer(json.loads(self.rfile.read(size)))
+                except (ValueError, TypeError):
+                    return self.respond(400, b'{"error":"invalid_request"}', head=head)
+                except OSError:
+                    return self.respond(503, b'{"error":"storage_unavailable"}', head=head)
+                return self.respond(200, json.dumps(result).encode("utf-8"), head=head)
             if path == "/admin/api/stability/reset":
                 if self.command != "POST":
                     return self.respond(405, b"", head=head)

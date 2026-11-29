@@ -260,3 +260,12 @@ td{padding:13px 23px;border-top:1px solid #233044;color:#95a7bd;font-size:12px}t
 .stability-live .incident-type{margin:6px 0}
 .stability-scroll{overflow-x:auto}
 #view-stability .view-heading{flex-wrap:wrap;gap:12px}
+
+/* TV output cards: separate viewer identity from shared upstream state. */
+.viewer-tile{min-width:0;display:flex;flex-direction:column;gap:7px}
+.viewer-tile .cdn-session{flex:1;width:100%;align-items:flex-start}
+.viewer-name{font-size:14px;font-weight:700;color:var(--accent)}
+.viewer-facts{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:2px}
+.viewer-rename{align-self:flex-end;background:transparent;border:1px solid #29384b;border-radius:7px;padding:6px 10px;color:var(--muted);font:inherit;font-size:11px;cursor:pointer}
+.viewer-rename:hover,.viewer-rename:focus-visible{color:var(--accent);border-color:var(--accent)}
+#viewer-summary{margin-top:8px}
