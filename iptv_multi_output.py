@@ -107,7 +107,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = self.options["max_streams"] if slot == 1 else 1
+                    opts["max_streams"] = 2 if self.uniform_capacity else (
+                        self.options["max_streams"] if slot == 1 else 1)
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
@@ -184,7 +185,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             multi = isinstance(session_key, tuple)
             tuning = self.tunings.get(session_key)
             retuning = tuning is not None and tuning.mux.channel_id != cid
-            dedicated = player is not None and manager.prefer_owner_tuning and manager.max_streams == 1
+            dedicated = player is not None and manager.prefer_owner_tuning and (
+                manager.max_streams == 1 or (self.uniform_capacity and home != 1))
             superseded = None
             protected = ()
             if dedicated:
