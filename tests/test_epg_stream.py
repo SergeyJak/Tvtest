@@ -4,7 +4,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from iptv_epg_stream import build_epg
+from iptv_epg_stream import build_epg, normalize
 from iptv_multi import channels_from_text
 
 
@@ -30,6 +30,61 @@ def guide(title="Новости", channel="russia24", count=1):
 
 
 class StreamingEpgTests(unittest.TestCase):
+    def test_video_quality_variants_preserve_channel_identity(self):
+        for suffix in ("HD 50", "HD50", "UHD 60 FPS", "1080p", "4K", "50fps"):
+            self.assertEqual(normalize("РБК " + suffix), normalize("РБК"))
+        self.assertEqual(normalize("Sky Sports News HD 50 UK"), normalize("Sky Sports News UK"))
+        for left, right in (
+            ("Россия 1 +2", "Россия 1 -2"),
+            ("Россия 1 +2", "Россия 1 2"),
+            ("Россия 1 +2 (Уфа)", "Россия 1 +2 (Омск)"),
+            ("Sky Sports UK", "Sky Sports US"),
+            ("Sky Sports 1", "Sky Sports 2"),
+            ("Sport 50", "Sport"),
+            ("Cinema HD Orig", "Cinema HD"),
+            ("Disney+", "Disney"),
+        ):
+            self.assertNotEqual(normalize(left), normalize(right))
+
+    def test_quality_variants_match_without_replacing_regional_or_offset_schedules(self):
+        names = ["РБК HD 50", "Sky Sports News HD50 UK", "Sky Sports News HD50 US",
+                 "Россия 1 +2 (Уфа)", "Россия 1 -2 (Уфа)", "Россия 1 +2 (Омск)",
+                 "Cinema HD Orig", "Cinema HD"]
+        playlist = "#EXTM3U\n" + "\n".join(
+            f'#EXTINF:-1 tvg-id="private-{i}",{name}\nhttps://example.invalid/{i}'
+            for i, name in enumerate(names))
+        listings = [("rbc", "РБК", "Business news"),
+                    ("sky", "Sky Sports News UK", "Sports UK"),
+                    ("ufa", "Россия 1 +2 (Уфа)", "Ufa"),
+                    ("cinema", "Cinema", "Film")]
+        xml = "<tv>" + "".join(
+            f'<channel id="{cid}"><display-name>{name}</display-name></channel>'
+            for cid, name, title in listings) + "".join(
+            f'<programme channel="{cid}" start="20261122080000 +0000" stop="20261122090000 +0000"><title>{title}</title></programme>'
+            for cid, name, title in listings) + "</tv>"
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            source, output = tmp / "guide.xml", tmp / "out.xml"
+            source.write_text(xml, encoding="utf-8")
+            report = build_epg(playlist, [str(source)], output)
+            ids = [c.id for c in channels_from_text(playlist)]
+            actual = {p.get("channel"): p.findtext("title") for p in ET.parse(output).findall("programme")}
+            self.assertEqual(actual, {ids[0]:"Business news", ids[1]:"Sports UK",
+                                      ids[3]:"Ufa", ids[7]:"Film"})
+            self.assertEqual(report["channels_with_epg"], 4)
+
+    def test_conflicting_display_aliases_without_exact_id_are_rejected(self):
+        playlist = "#EXTM3U\n#EXTINF:-1,News East\nhttps://example.invalid/east\n#EXTINF:-1,News West\nhttps://example.invalid/west"
+        xml = ('<tv><channel id="ambiguous"><display-name>News East</display-name>'
+               '<display-name>News West</display-name></channel>'
+               '<programme channel="ambiguous" start="20261122080000 +0000"><title>News</title></programme></tv>')
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            source, output = tmp / "guide.xml", tmp / "out.xml"
+            source.write_text(xml)
+            with self.assertRaisesRegex(ValueError, "No matching XMLTV programmes"):
+                build_epg(playlist, [str(source)], output)
+
     def test_gzip_and_priority_with_multiple_sources(self):
         with tempfile.TemporaryDirectory() as folder:
             tmp = Path(folder)
