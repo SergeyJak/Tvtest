@@ -355,10 +355,11 @@ class AdminTests(unittest.TestCase):
         self.assertIn("/channels.m3u", data["m3u"])
         with self.request("/admin/api/profiles") as response:
             profiles = json.load(response)["profiles"]
-        self.assertEqual(len(profiles), 3)
+        self.assertEqual(len(profiles), 4)
         self.assertTrue(profiles[0]["configured"])
         self.assertFalse(profiles[1]["configured"])
         self.assertFalse(profiles[2]["configured"])
+        self.assertFalse(profiles[3]["configured"])
         self.assertEqual(profiles[0]["m3u"], data["m3u"])
         self.assertNotEqual(profiles[0]["m3u"], profiles[1]["m3u"])
 
@@ -557,7 +558,7 @@ class AdminTests(unittest.TestCase):
             self.assertNotIn("epg_url", row)
             self.assertNotIn("token", row)
         with self.assertRaises(urllib.error.HTTPError) as err:
-            self.request("/admin/api/profiles/4", data=payload, json_body=True)
+            self.request("/admin/api/profiles/5", data=payload, json_body=True)
         self.assertEqual(err.exception.code, 404)
 
     def test_admin_can_save_remote_m3u_and_receives_private_playback_link(self):
@@ -581,6 +582,22 @@ class AdminTests(unittest.TestCase):
         self.assertNotIn("STREAM_CREDENTIAL", response_text)
         self.assertNotIn("source_url", response_text)
         self.assertIn("Другой канал", self.state.profiles.snapshot_path(2).read_text())
+
+    def test_admin_can_configure_fourth_cabinet_with_distinct_private_link(self):
+        self.login().close()
+        before = self.state.profiles.all()[:3]
+        body = json.dumps({"name": "Мой ТВ", "m3u_url": "https://provider.example/private-list"}).encode()
+        with (patch("iptv_profiles.download_playlist", return_value=PLAYLIST),
+              patch("iptv_profiles.validate_source_url", side_effect=lambda value: value),
+              patch("iptv_profile_jobs.start_generation") as generate):
+            with self.request("/admin/api/profiles/4", data=body, json_body=True) as response:
+                data = json.load(response)["profiles"]
+        self.assertEqual(self.state.profiles.all()[:3], before)
+        self.assertTrue(data[3]["configured"])
+        self.assertEqual(data[3]["name"], "Мой ТВ")
+        self.assertNotEqual(data[3]["m3u"], data[0]["m3u"])
+        self.assertNotIn("private-list", json.dumps(data))
+        generate.assert_called_once()
 
     def test_profile_save_requires_login(self):
         payload = json.dumps({"name": "My TV"}).encode()
