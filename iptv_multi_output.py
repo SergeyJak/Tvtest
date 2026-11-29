@@ -275,6 +275,11 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 unavailable[home] = {"state": "STREAM_LIMIT", **(denial or {})}
             sources.update(reserves)
             dropped = set(tuning.sources.values()) - set(sources.values())
+            if self.single_reserve:
+                prior_reserve = {slot: pair for slot, pair in tuning.sources.items() if slot != home}
+                if prior_reserve != reserves:
+                    tuning.reserve_since = now
+                    tuning.reserve_bad_since = None
             tuning.sources = sources
             tuning.unavailable = unavailable
             self._release_unused(dropped)
