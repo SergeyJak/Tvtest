@@ -445,6 +445,24 @@ class ProfileRegistry:
                 protected = {worker for other in self.tunings.values()
                              for source_manager, worker in other.sources.values()
                              if source_manager is manager and not worker.standby}
+                # A known device may reclaim its own previous channel when
+                # capacity is full, but only if no other active viewer or
+                # cabinet relies on that worker. Anonymous devices never
+                # evict each other based on an ambiguous IP/UA signature.
+                previous_cid = self.multi_devices.get(player) if isinstance(player, str) else None
+                previous = self.tunings.get((home, previous_cid)) if previous_cid != cid else None
+                if previous is not None and player in previous.players:
+                    other_viewers = any(other != player and now - seen < SESSION_IDLE_SECONDS
+                                        for other, seen in previous.players.items())
+                    old_source = previous.sources.get(home)
+                    if old_source is not None and old_source[0] is manager and not other_viewers:
+                        old_worker = old_source[1]
+                        shared = any(other is not previous and any(
+                            source_worker is old_worker for _, source_worker in other.sources.values())
+                            for other in self.tunings.values())
+                        if not shared:
+                            superseded = old_worker
+                            protected.discard(old_worker)
             worker = manager.start(cid, denial=denial, superseded=superseded,
                                    protected=protected, count_denial=False)
             if worker is None and not dedicated:
