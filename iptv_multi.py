@@ -779,6 +779,8 @@ def main(argv=None):
     p.add_argument("--profiles-dir", type=Path, default=Path(".iptv_profiles"),
                    help="Owner-only persisted three-TV-profile configuration")
     args = p.parse_args(argv)
+    if (args.profiles_dir / "two-streams-per-cabinet.enabled").exists():
+        args.max_streams = 2
     if args.startup_wait is None:
         args.startup_wait = 18
         if args.require_startup_reserve:
