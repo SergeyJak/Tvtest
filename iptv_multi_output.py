@@ -292,6 +292,11 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             if not route:
                 unavailable[slot] = {"state": "NOT_CONFIGURED"}
                 continue
+            # Cabinet 4 is deliberately isolated during the playback trial.
+            # Never use its subscription as a mirror for the existing TVs.
+            if home == 4 or slot == 4:
+                unavailable[slot] = {"state": "ISOLATED_CABINET"}
+                continue
             manager = route[0]
             matching_id = self._matching_channel_id(owner, manager, wanted)
             if matching_id is None:
@@ -395,7 +400,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             self._prune_failovers(now)
             enabled = not (self.store.directory / "multicdn.disabled").exists()
             viewers = {}
-            load = {slot: 0 for slot in (1, 2, 3)}
+            load = {slot: 0 for slot in (1, 2, 3, 4)}
             for tuning in self.tunings.values():
                 mux = tuning.mux
                 home = mux.home_slot
