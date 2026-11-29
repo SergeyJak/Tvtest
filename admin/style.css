@@ -109,7 +109,7 @@ td{padding:13px 23px;border-top:1px solid #233044;color:#95a7bd;font-size:12px}t
 
 
 /* Three private TV cabinets */
-.profiles-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:16px;margin:20px 0 18px}
+.profiles-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:16px;margin:20px 0 18px}
 .tv-profile-card{padding:24px;min-width:0;background:linear-gradient(155deg,#182435,#121b29)}
 .profile-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:12px}
 .profile-card-head .eyebrow{font-size:9px;margin-bottom:10px}
@@ -186,7 +186,7 @@ td{padding:13px 23px;border-top:1px solid #233044;color:#95a7bd;font-size:12px}t
 .cdn-monitor-metric{margin:12px 0 8px;font-weight:720;font-size:clamp(20px,2.2vw,29px);letter-spacing:-.7px;line-height:1.2;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .cdn-detail-panel{margin:18px 0;padding:23px 25px;min-width:0}
 .cdn-detail-panel .panel-heading{margin-bottom:18px}
-.cdn-monitor-sources{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}
+.cdn-monitor-sources{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
 .cdn-monitor-source{background:#172333;border:1px solid #2a394c;padding:19px 17px;border-radius:12px;min-width:0}
 .cdn-monitor-source.selected{border-color:rgba(115,231,208,.75);background:linear-gradient(155deg,rgba(67,170,147,.14),#172333 57%)}
 .cdn-monitor-source-top{display:flex;justify-content:space-between;gap:9px;align-items:flex-start;margin-bottom:20px;flex-wrap:wrap}
@@ -231,7 +231,7 @@ td{padding:13px 23px;border-top:1px solid #233044;color:#95a7bd;font-size:12px}t
 .cdn-cabin-button.active{border-color:#73e7d0;background:rgba(66,182,153,.13);color:#e9fff8;font-weight:660}
 .cdn-cabin-button:focus-visible{outline:2px solid #73e7d0;outline-offset:2px}
 .cdn-cabin-online{color:#73e7d0;font-size:13px}
-@media(max-width:600px){.cdn-cabin-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.cdn-cabin-button{padding:10px 5px;font-size:11px;overflow-wrap:anywhere}}
+@media(max-width:600px){.cdn-cabin-switch{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.cdn-cabin-button{padding:10px 5px;font-size:11px;overflow-wrap:anywhere}}
 
 
 /* Choose a watched channel within the selected TV cabin. */
