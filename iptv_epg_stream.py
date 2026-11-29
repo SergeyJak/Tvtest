@@ -80,23 +80,14 @@ def open_epg(source: str, *, validate_remote=False):
             yield LimitedReader(replay, MAX_UNCOMPRESSED)
 
 
-# Only explicit video-format markers are optional; country, regional and
-# timeshift labels, channel numbers and original-language variants are identity.
-QUALITY = re.compile(
-    r"\b(?:uhd|fhd|hd|sd|4k|8k)(?:\s*(?:50|60)(?:\s*(?:fps|hz))?)?\b"
-    r"|\b(?:50|60)\s*(?:fps|hz)\b"
-    r"|\b(?:720p|1080[pi]|2160p|4320p|hevc|h265|h264|backup|резерв)\b"
-)
-TIMESHIFT = re.compile(r"([+\-−])\s*(?=\d)")
-
-
 def normalize(name: str) -> str:
-    name = unicodedata.normalize("NFKC", name).casefold().replace("ё", "е")
-    name = QUALITY.sub(" ", name)
-    # Keep the sign of a numeric offset. Never merge +2, -2 or plain 2.
-    name = TIMESHIFT.sub(lambda m: "+" if m[1] == "+" else "-", name)
-    name = re.sub(r"[\-−](?!\d)", " ", name)
-    return re.sub(r"[^\w+\-]+", "", name)
+    import re
+    import unicodedata
+
+    name = unicodedata.normalize("NFKC", name).casefold()
+    name = name.replace("ё", "е").replace("й", "и")
+    name = re.sub(r"\b(?:uhd|fhd|hd|sd|4k|8k|hevc|h265|h264|backup|резерв)\b", " ", name)
+    return re.sub(r"[^\w]+", "", name)
 
 
 def description_present(programme):
@@ -189,14 +180,7 @@ def build_epg(playlist: str, sources: list[str], output: Path,
 
         exact = by_provider_id.get(source_id, [])
         names = [normalize(name) for name in (source_id, *display_names)]
-        # Multiple display aliases can identify distinct channels; never guess
-        # which schedule belongs to them. Prefer a confirmed provider ID.
-        name_matches = [by_name[name] for name in dict.fromkeys(names) if name and name in by_name]
-        legacy = name_matches[0] if name_matches else ()
-        if any({c.id for c in group} != {c.id for c in legacy} for group in name_matches[1:]):
-            if not exact:
-                return []
-            legacy = ()
+        legacy = next((by_name[name] for name in names if name and name in by_name), ())
         if exact or legacy:
             candidates = {channel.id: direct_match for channel in exact}
             for channel in legacy:
