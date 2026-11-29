@@ -51,7 +51,7 @@ class MultiViewUiTests(unittest.TestCase):
             page.goto(f"http://127.0.0.1:{server.server_port}/admin/")
             page.locator("#password").fill(state.password)
             page.locator("#login-button").click()
-            cards = page.locator("#cdn-sources button")
+            cards = page.locator("#cdn-sources .cdn-session")
             expect(cards).to_have_count(3)
             for slot, channel in enumerate(("Channel A", "Channel A", "Channel B"), start=1):
                 card = page.locator(f"#cdn-sources button[data-home='{slot}']")
@@ -88,7 +88,7 @@ class MultiViewUiTests(unittest.TestCase):
             fixture.fill_cache(fixture.base_manager.start(cid), "local-video")
             self.assertEqual(fixture.fetch_manifest(token, cid, device)[0], 200)
         state = fixture.admin_state()
-        state.password = "local-ui-test-password"
+        state.password = "local-ui-test-password-for-login"
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_admin_handler(state, secure_cookies=False))
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
