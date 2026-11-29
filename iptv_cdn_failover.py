@@ -135,16 +135,21 @@ class FailoverMux:
             self.last_request = now
             # Keep next_sequence and each worker's last published cursor.
 
+    def has_unpublished(self, stream) -> bool:
+        """Can this worker advance this viewer's timeline on the next poll?"""
+        gateway = stream.gateway
+        with self.lock, gateway.lock:
+            window = gateway.published(commit=False)
+            epoch, last = self.published_cursors.get(stream, (gateway.cache_epoch, None))
+            return bool(window and (epoch != gateway.cache_epoch or last is None or window[-1][0] > last))
+
     def start_from_ready(self, slot, stream, now: float) -> bool:
         """Capture an initial HLS window before the router switches the viewer."""
         gateway = stream.gateway
         with self.lock, gateway.lock:
             if gateway.stop.is_set() or not self._health(stream)["fresh"]:
                 return False
-            epoch = gateway.cache_epoch
-            previous_epoch, last = self.published_cursors.get(stream, (epoch, None))
-            window = gateway.published(commit=False)
-            if not window or (epoch == previous_epoch and last is not None and window[-1][0] <= last):
+            if not self.has_unpublished(stream):
                 return False
             self.restart_session(now)
             return self._publish_from(slot, stream, now)

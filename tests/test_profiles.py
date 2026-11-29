@@ -1247,6 +1247,155 @@ class ThreeCabinetTests(unittest.TestCase):
         self.enable_primary_multi_output()
         self.check_fourth_isolation()
 
+    def single_reserve_setup(self, multi=False):
+        (self.store.directory / "single-reserve.enabled").touch()
+        (self.store.directory / "two-streams-per-cabinet.enabled").touch()
+        if multi:
+            (self.store.directory / "multi-output-1.enabled").touch()
+        self.reopen_gateway()
+        tokens = {slot: self.configure_backup(slot) for slot in (1, 2, 3, 4)}
+        managers = {slot: self.registry.resolve(token)[0] for slot, token in tokens.items()}
+        return tokens, managers
+
+    def check_single_reserve_limit(self, multi=False):
+        tokens, managers = self.single_reserve_setup(multi)
+        cid = managers[4].order[0]
+        mux, sources = self.registry.failover_for(tokens[4], cid)
+        self.assertEqual(len(sources), 2)
+        self.assertIn(4, dict(sources))
+        reserve, worker = next((slot, worker) for slot, worker in sources if slot != 4)
+        self.assertEqual(sum(len(m.active) for m in managers.values()), 2)
+        self.fill_cache(dict(sources)[4], "home")
+        self.fill_cache(worker, "reserve")
+        self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+        self.assertEqual(mux.source_slot, 4)
+        # An alternative becoming ready must not replace a healthy assignment.
+        other = next(slot for slot in (1, 2, 3) if slot != reserve)
+        self.fill_cache(managers[other].start(cid), "other")
+        for _ in range(3):
+            _, current = self.registry.failover_for(tokens[4], cid)
+            self.assertIs(dict(current)[reserve], worker)
+            self.assertEqual(set(dict(current)), {4, reserve})
+        self.assertFalse(worker.gateway.stop.is_set())
+
+    def test_single_reserve_including_fourth_cabinet_default_registry(self):
+        self.check_single_reserve_limit()
+
+    def test_single_reserve_including_fourth_cabinet_multi_output_registry(self):
+        self.check_single_reserve_limit(multi=True)
+
+    def test_single_reserve_prefers_clean_warm_source_and_rotates_only_after_sustained_failure(self):
+        from iptv_profile_gateway import RESERVE_BAD_SECONDS, RESERVE_WARMUP_SECONDS
+        tokens, managers = self.single_reserve_setup(True)
+        cid = managers[4].order[0]
+        bad = managers[1].start(cid)
+        good = managers[2].start(cid, standby=True)
+        self.fill_cache(bad, "bad")
+        self.fill_cache(good, "good")
+        bad.gateway.errors = 5
+        bad.gateway.slow_segments = 3
+        mux, workers = self.registry.failover_for(tokens[4], cid)
+        self.assertEqual(set(dict(workers)), {4, 2})
+        tuning = self.registry.tunings[4]
+        self.fill_cache(dict(workers)[4], "home")
+        self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+        self.assertEqual(mux.source_slot, 4)
+        good.gateway.last_segment_download -= 100
+        # The warmup and failure grace periods are independent of manifest count.
+        _, workers = self.registry.failover_for(tokens[4], cid)
+        self.assertEqual(set(dict(workers)), {4, 2})
+        tuning.reserve_since -= max(RESERVE_WARMUP_SECONDS, managers[2].startup_reserve + 20) + 1
+        _, workers = self.registry.failover_for(tokens[4], cid)
+        self.assertEqual(set(dict(workers)), {4, 2})
+        self.assertIsNotNone(tuning.reserve_bad_since)
+        tuning.reserve_bad_since -= RESERVE_BAD_SECONDS + 1
+        self.fill_cache(bad, "other")
+        _, workers = self.registry.failover_for(tokens[4], cid)
+        self.assertEqual(set(dict(workers)), {4, 1})
+        self.assertTrue(good.gateway.stop.is_set())
+        self.assertNotIn(cid, managers[2].active)
+        self.assertGreater(tuning.reserve_retry_after[2], time.monotonic())
+        self.assertEqual(mux.source_slot, 4)
+
+    def start_on_single_reserve(self, multi):
+        tokens, managers = self.single_reserve_setup(multi)
+        cid = managers[4].order[0]
+        mux, workers = self.registry.failover_for(tokens[4], cid)
+        slot, reserve = next((slot, worker) for slot, worker in workers if slot != 4)
+        self.fill_cache(reserve, "reserve")
+        self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+        self.assertEqual(mux.source_slot, slot)
+        tuning = self.registry.tunings[4]
+        tuning.reserve_since -= 300
+        return tokens[4], cid, managers, tuning, reserve
+
+    def test_stale_serving_reserve_publishes_cached_video_before_cold_replacement(self):
+        token, cid, _, tuning, reserve = self.start_on_single_reserve(False)
+        gw = reserve.gateway
+        with gw.lock:
+            gw.cache[6] = (6.0, b"still playable")
+            gw.latest = 6
+            gw.last_segment_download -= 100
+        tuning.mux.last_progress -= 100
+        tuning.reserve_bad_since = time.monotonic() - 100
+        status, playlist = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        segment = next(line for line in reversed(playlist.splitlines()) if line.startswith("/"))
+        with urllib.request.urlopen(self.base + segment, timeout=4) as reply:
+            self.assertEqual(reply.read(), b"still playable")
+        self.assertIs(tuning.mux.source_stream, reserve)
+        self.assertFalse(gw.stop.is_set())
+
+    def test_fresh_download_with_frozen_playlist_rotates_to_advancing_reserve(self):
+        token, cid, managers, tuning, reserve = self.start_on_single_reserve(True)
+        mux = tuning.mux
+        next_number = mux.next_sequence
+        other_slot = next(slot for slot in managers if slot not in (4, mux.source_slot))
+        self.fill_cache(managers[other_slot].start(cid), "replacement")
+        mux.last_progress -= 100
+        self.assertEqual(self.fetch_manifest(token, cid)[0], 200)
+        self.assertIs(mux.source_stream, reserve)
+        self.assertIsNotNone(tuning.reserve_bad_since)
+        tuning.reserve_bad_since -= 100
+        status, playlist = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        self.assertIn("#EXT-X-DISCONTINUITY\n", playlist)
+        self.assertGreater(mux.next_sequence, next_number)
+        self.assertEqual(mux.source_slot, other_slot)
+        segment = next(line for line in reversed(playlist.splitlines()) if line.startswith("/"))
+        with urllib.request.urlopen(self.base + segment, timeout=4) as reply:
+            self.assertTrue(reply.read().startswith(b"replacement-"))
+
+    def test_single_reserve_keeps_owner_priority_and_limits_foreign_claims(self):
+        tokens, managers = self.single_reserve_setup(True)
+        first, second = managers[1].order
+        _, first_workers = self.registry.failover_for(tokens[1], first)
+        first_reserve = next(slot for slot, _ in first_workers if slot != 1)
+        _, second_workers = self.registry.failover_for(tokens[1], second)
+        self.assertEqual(len(second_workers), 2)
+        self.assertNotIn(first_reserve, dict(second_workers))
+        self.assertEqual(len(managers[1].active), 2)
+        # An owner can still play its own channel when both slots are occupied.
+        owner = managers[first_reserve]
+        self.assertIsNotNone(owner.start(first))
+        self.assertFalse(owner.active[first].standby)
+        self.assertIsNotNone(owner.start(second))
+        self.assertLessEqual(len(owner.active), 2)
+        self.assertFalse(owner.active[first].gateway.stop.is_set())
+        self.assertEqual(len(managers[1].active), 2)
+
+    def test_single_reserve_can_play_with_no_matching_backup(self):
+        (self.store.directory / "single-reserve.enabled").touch()
+        self.reopen_gateway()
+        token = self.configure_backup(4, OTHER)
+        self.configure_backup(2, PLAYLIST)
+        manager = self.registry.resolve(token)[0]
+        cid = manager.order[0]
+        _, workers = self.registry.failover_for(token, cid)
+        self.assertEqual([slot for slot, _ in workers], [4])
+        self.fill_cache(dict(workers)[4], "isolated")
+        self.assertEqual(self.fetch_manifest(token, cid)[0], 200)
+
     def test_uniform_capacity_two_streams_in_every_cabinet(self):
         (self.store.directory / "two-streams-per-cabinet.enabled").touch()
         (self.store.directory / "multi-output-1.enabled").touch()

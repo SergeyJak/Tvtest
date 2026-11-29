@@ -18,12 +18,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from iptv_profiles import ProfileStore, atomic_private_write
-from iptv_cdn_failover import FailoverMux, SESSION_IDLE_SECONDS, MAX_GUESTS_PER_SOURCE
+from iptv_cdn_failover import FailoverMux, PUBLISH_STALL_SECONDS, SESSION_IDLE_SECONDS, MAX_GUESTS_PER_SOURCE
 
 if TYPE_CHECKING:
     from iptv_multi import ActiveStream, MultiGateway
 
 ARCHIVED_CHANNELS_PER_CABIN = 32
+RESERVE_WARMUP_SECONDS = 45.0
+RESERVE_BAD_SECONDS = 25.0
+RESERVE_RETRY_SECONDS = 120.0
 
 
 @dataclass
@@ -86,6 +89,9 @@ class Tuning:
     unavailable: dict = field(default_factory=dict)
     blocked_reason: tuple | None = None
     reported_switch: dict | None = None
+    reserve_since: float = 0.0
+    reserve_bad_since: float | None = None
+    reserve_retry_after: dict[int, float] = field(default_factory=dict)
 
     def note_player(self, player, now):
         if player is not None:
@@ -167,6 +173,7 @@ class ProfileRegistry:
         self.legacy_epg = legacy_epg
         self.options = dict(manager_options)
         self.uniform_capacity = (store.directory / "two-streams-per-cabinet.enabled").exists()
+        self.single_reserve = (store.directory / "single-reserve.enabled").is_file()
         self.lock = threading.RLock()
         self.last_mtime = -1
         self.managers = {}  # slot -> (revision, manager)
@@ -449,12 +456,153 @@ class ProfileRegistry:
                 unavailable[home] = {"state": "STREAM_LIMIT", **(denial or {})}
             sources.update(reserves)
             dropped = set(tuning.sources.values()) - set(sources.values())
+            if self.single_reserve:
+                prior_reserve = {slot: pair for slot, pair in tuning.sources.items() if slot != home}
+                if prior_reserve != reserves:
+                    tuning.reserve_since = now
+                    tuning.reserve_bad_since = None
             tuning.sources = sources
             tuning.unavailable = unavailable
             self._release_unused(dropped)
             return tuning.mux, tuning.candidates()
 
+    def _single_reserve(self, home, owner, wanted, *, ready_only=False):
+        """Select at most one guest source under the registry lock.
+
+        Observe existing workers without opening speculative streams. A warm,
+        usable mirror wins over a cold candidate; retain a healthy assignment.
+        A failed mirror is released before starting its replacement. Each
+        cabinet can host at most one foreign reservation, leaving owner priority
+        to MultiGateway.start's existing standby preemption.
+        """
+        now = time.monotonic()
+        tuning = next((t for t in self.tunings.values()
+                       if t.mux.home_slot == home and t.mux.channel_id == wanted.id), None)
+        previous = next(((slot, manager, worker)
+                         for slot, (manager, worker) in tuning.sources.items()
+                         if slot != home), None) if tuning else None
+        claimed = {slot for t in self.tunings.values() if t is not tuning
+                   for slot, (_, worker) in t.sources.items()
+                   if slot != t.mux.home_slot and not worker.gateway.stop.is_set()}
+        unavailable = {}
+        candidates = {}
+        for profile in self.store.all():
+            slot = profile["slot"]
+            if slot == home:
+                continue
+            route = self.routes.get(profile["token"])
+            if not route:
+                unavailable[slot] = {"state": "NOT_CONFIGURED"}
+                continue
+            if slot in claimed:
+                unavailable[slot] = {"state": "GUEST_RESERVED"}
+                continue
+            manager = route[0]
+            matching = self._matching_channel_id(owner, manager, wanted)
+            if matching is None:
+                unavailable[slot] = {"state": "NO_UNIQUE_CHANNEL_MATCH"}
+                continue
+            with manager.lock:
+                manager.sweep_locked()
+                worker = manager.active.get(matching)
+                if worker is not None and worker.gateway.stop.is_set():
+                    unavailable[slot] = {"state": "WORKER_STOPPED"}
+                    continue
+                health = FailoverMux._health(worker) if worker is not None else None
+                occupied = len(manager.active)
+                if ready_only and not (health and health["fresh"]):
+                    unavailable[slot] = {"state": "NOT_READY"}
+                    continue
+                if worker is None and occupied >= manager.max_streams:
+                    capacity = {}
+                    manager.record_capacity_denial(capacity, count=False)
+                    unavailable[slot] = {"state": "STREAM_LIMIT", **capacity}
+                    continue
+                # Prefer existing playable video; among equally ready candidates
+                # compare errors, slow downloads, download age, then buffer.
+                # Unknown cold sources have no measured channel quality.
+                if health is not None:
+                    age = health["age_seconds"]
+                    rank = (2 if health["fresh"] else 0,
+                            -(health["errors"] or 0), -(health["slow_segments"] or 0),
+                            -(age if age is not None else float("inf")),
+                            health["contiguous_tail_seconds"] or 0, -occupied, -slot)
+                else:
+                    rank = (1, 0, 0, 0, 0, -occupied, -((slot - home) % 4))
+                candidates[slot] = (rank, manager, matching, worker, health)
+
+        chosen = None
+        if previous is not None and previous[0] in candidates:
+            slot, manager, worker = previous
+            _, current_manager, _, current_worker, health = candidates[slot]
+            if manager is current_manager and worker is current_worker:
+                mux = tuning.mux
+                stalled = bool(mux.history and now - mux.last_progress >= PUBLISH_STALL_SECONDS)
+                # A stale download can still feed the TV from cache. Conversely
+                # a fresh download may never advance the published HLS window.
+                if worker is mux.source_stream:
+                    usable = not stalled or mux.has_unpublished(worker)
+                else:
+                    usable = health["fresh"] and (not stalled or mux.has_unpublished(worker))
+                if usable:
+                    tuning.reserve_bad_since = None
+                    chosen = slot
+                elif now - tuning.reserve_since < max(RESERVE_WARMUP_SECONDS, manager.startup_reserve + 20):
+                    chosen = slot
+                else:
+                    if tuning.reserve_bad_since is None:
+                        tuning.reserve_bad_since = now
+                    if now - tuning.reserve_bad_since < RESERVE_BAD_SECONDS:
+                        chosen = slot
+                    else:
+                        alternatives = [s for s in candidates if s != slot
+                                        and tuning.reserve_retry_after.get(s, 0) <= now
+                                        and candidates[s][0][0] > 0
+                                        and (candidates[s][3] is None or mux.has_unpublished(candidates[s][3]))]
+                        if alternatives:
+                            tuning.reserve_retry_after[slot] = now + RESERVE_RETRY_SECONDS
+                            chosen = max(alternatives, key=lambda s: candidates[s][0])
+                        else:
+                            chosen = slot  # No better eligible source: don't churn.
+        if chosen is None:
+            eligible = [slot for slot in candidates
+                        if not tuning or tuning.reserve_retry_after.get(slot, 0) <= now]
+            if eligible:
+                chosen = max(eligible, key=lambda slot: candidates[slot][0])
+
+        if previous is not None and not ready_only:
+            slot, manager, worker = previous
+            if (chosen != slot or candidates[slot][1] is not manager
+                    or candidates[slot][3] is not worker):
+                tuning.sources.pop(slot, None)
+                self._release_unused([(manager, worker)])
+                tuning.reserve_bad_since = None
+
+        for slot in candidates:
+            if slot != chosen:
+                unavailable[slot] = {"state": "RESERVE_COOLDOWN" if tuning and
+                                     tuning.reserve_retry_after.get(slot, 0) > now
+                                     else "RESERVE_NOT_SELECTED"}
+        if chosen is None:
+            return {}, unavailable
+        _, manager, matching, existing, _ = candidates[chosen]
+        with manager.lock:
+            if ready_only:
+                worker = manager.active.get(matching)
+                if worker is not existing or worker is None or worker.gateway.stop.is_set():
+                    unavailable[chosen] = {"state": "WORKER_STOPPED"}
+                    return {}, unavailable
+            else:
+                capacity = {}
+                worker = manager.start(matching, standby=True, denial=capacity, count_denial=False)
+                if worker is None:
+                    unavailable[chosen] = {"state": "STREAM_LIMIT", **capacity}
+                    return {}, unavailable
+        return {chosen: (manager, worker)}, unavailable
+
     def _reserves(self, home, owner, wanted, *, ready_only=False):
+        if self.single_reserve:
+            return self._single_reserve(home, owner, wanted, ready_only=ready_only)
         sources = {}
         unavailable = {}
         usage = self._guest_usage(home, time.monotonic()) if ready_only else {}
