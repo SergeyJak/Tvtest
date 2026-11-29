@@ -173,7 +173,7 @@
     const sessions = (data.multi_cdn || []).filter(isLiveCdn)
       .sort((a, b) => a.home_cabinet - b.home_cabinet);
     card.hidden = sessions.length === 0;
-    text("cdn-viewer-count", "Телевизоров · " + n(sessions.length));
+    text("cdn-viewer-count", "Телевизоров (оценка) · " + n(sessions.reduce((count, session) => count + (session.viewer_count || 1), 0)));
     const target = $("cdn-sources");
     target.replaceChildren();
     const names = new Map((data.cabins || []).map(cabin => [cabin.slot, cabin.name]));
