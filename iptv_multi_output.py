@@ -130,6 +130,32 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 self._end_cabin(slot)
             self.routes = routes
 
+    def _native_channel_enabled(self, cid):
+        return (self.store.directory / f"native-hls-{cid}.enabled").is_file()
+
+    def native_channel_enabled(self, token, cid):
+        """Live diagnostic switch, scoped to one primary channel."""
+        with self.lock:
+            return self._slot_for_token(token) == 1 and self._native_channel_enabled(cid)
+
+    def start_native_channel(self, token, cid, denial=None):
+        """Reuse the home cache, never evict another viewer for a diagnostic."""
+        with self.lock:
+            route = self.routes.get(token)
+            if route is None or self._slot_for_token(token) != 1:
+                return None
+            manager = route[0]
+            with manager.lock:
+                manager.sweep_locked()
+                if cid not in manager.active and len(manager.active) >= manager.max_streams:
+                    manager.record_capacity_denial(denial)
+                    return None
+                worker = manager.start(cid, denial=denial)
+            if worker is not None:
+                # Release only this channel's virtual tuning and unused mirrors.
+                self._end_tuning((1, cid))
+            return worker
+
     def _selected_guest_workers(self, home):
         return {tuning.mux.source_stream for tuning in self.tunings.values()
                 if tuning.mux.home_slot != home and tuning.mux.source_slot == home}
@@ -209,6 +235,9 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 # capacity is full, but only if no other active viewer or
                 # cabinet relies on that worker. Anonymous devices never
                 # evict each other based on an ambiguous IP/UA signature.
+                with manager.lock:
+                    protected.update(worker for worker in manager.active.values()
+                                     if self._native_channel_enabled(worker.channel.id))
                 previous_cid = self.multi_devices.get(player) if isinstance(player, str) else None
                 previous = self.tunings.get((home, previous_cid)) if previous_cid != cid else None
                 if previous is not None and player in previous.players:
