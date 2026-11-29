@@ -166,6 +166,7 @@ class ProfileRegistry:
         self.legacy_token = legacy_token
         self.legacy_epg = legacy_epg
         self.options = dict(manager_options)
+        self.uniform_capacity = (store.directory / "two-streams-per-cabinet.enabled").exists()
         self.lock = threading.RLock()
         self.last_mtime = -1
         self.managers = {}  # slot -> (revision, manager)
@@ -233,7 +234,8 @@ class ProfileRegistry:
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = self.options["max_streams"] if slot == 1 else 1
+                    opts["max_streams"] = 2 if self.uniform_capacity else (
+                        self.options["max_streams"] if slot == 1 else 1)
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
@@ -382,7 +384,8 @@ class ProfileRegistry:
             self._prune_failovers(now)
             tuning = self.tunings.get(home)
             retuning = tuning is not None and tuning.mux.channel_id != cid
-            dedicated = player is not None and manager.prefer_owner_tuning and manager.max_streams == 1
+            dedicated = player is not None and manager.prefer_owner_tuning and (
+                manager.max_streams == 1 or (self.uniform_capacity and home != 1))
             superseded = None
             protected = ()
             if dedicated:
