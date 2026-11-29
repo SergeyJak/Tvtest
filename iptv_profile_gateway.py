@@ -688,3 +688,11 @@ class ProfileRegistry:
                 manager.close()
             self.managers.clear()
             self.routes.clear()
+
+
+def create_profile_registry(store, *args, **kwargs):
+    """Keep the proven route as default; opt in to the isolated pilot."""
+    if (store.directory / "multi-output-1.enabled").exists():
+        from iptv_multi_output import MultiOutputProfileRegistry
+        return MultiOutputProfileRegistry(store, *args, **kwargs)
+    return ProfileRegistry(store, *args, **kwargs)

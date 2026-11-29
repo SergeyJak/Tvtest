@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from iptv_multi import MultiGateway, channels_from_text, make_multi_handler
 from iptv_profiles import ProfileStore, ProfileError
-from iptv_profile_gateway import ManifestCheckpoint, ProfileRegistry
+from iptv_profile_gateway import ManifestCheckpoint, ProfileRegistry, create_profile_registry
 from iptv_profile_jobs import generate_for_slot
 from iptv_telemetry import Telemetry, query_incidents, export_incident_rows
 
@@ -843,7 +843,7 @@ class ThreeCabinetTests(unittest.TestCase):
 
     def reopen_gateway(self):
         self.registry.close()
-        self.registry = ProfileRegistry(self.store, self.base_manager, self.legacy_token.read_text(),
+        self.registry = create_profile_registry(self.store, self.base_manager, self.legacy_token.read_text(),
                                         self.legacy_epg, dict(max_streams=2, startup_wait=3))
         self.server.RequestHandlerClass = make_multi_handler(
             self.base_manager, self.legacy_token.read_text(), profile_registry=self.registry)
@@ -1155,6 +1155,87 @@ class ThreeCabinetTests(unittest.TestCase):
             gw.delay = gw.startup_reserve = 0
             gw.last_progress = gw.last_segment_download = time.time()
             gw._fast_start_at = 0
+
+    def test_registry_factory_preserves_proven_default(self):
+        self.reopen_gateway()
+        self.assertIs(type(self.registry), ProfileRegistry)
+
+    def enable_primary_multi_output(self):
+        (self.store.directory / "multi-output-1.enabled").touch()
+        self.reopen_gateway()
+        self.assertTrue(self.registry.multi_output)
+        return self.store.get(1)["token"]
+
+    def test_primary_multi_output_isolates_two_channels_and_shares_identical_channel(self):
+        token = self.enable_primary_multi_output()
+        first, second = self.base_manager.order
+        self.fill_cache(self.base_manager.start(first), "parents")
+        self.fill_cache(self.base_manager.start(second), "mine")
+        with self.request(token, f"channel/{first}/index.m3u8?device=parents") as response:
+            parents_url = response.geturl()
+            parents_segment = next(line for line in response.read().decode().splitlines()
+                                   if line.startswith("/"))
+        with self.request(token, f"channel/{second}/index.m3u8?device=mine") as response:
+            mine_url = response.geturl()
+            mine_segment = next(line for line in response.read().decode().splitlines()
+                                if line.startswith("/"))
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            results = list(requests.map(self.fetch_tv_url, [parents_url, mine_url]))
+        self.assertEqual([status for status, _ in results], [200, 200])
+        for segment, prefix in ((parents_segment, b"parents-"), (mine_segment, b"mine-")):
+            with urllib.request.urlopen(self.base + segment) as response:
+                self.assertTrue(response.read().startswith(prefix))
+        original_mux = self.registry.existing_failover(token, first)
+        with self.request(token, f"channel/{first}/index.m3u8?device=third") as response:
+            self.assertEqual(response.status, 200)
+        self.assertIs(self.registry.existing_failover(token, first), original_mux)
+        self.assertEqual(len(self.base_manager.active), 2)
+        reports = self.registry.monitor_snapshot()[1]["multi_cdn"]
+        self.assertEqual({r["channel_id"]: r["viewer_count"] for r in reports if r["tuned"]},
+                         {first: 2, second: 1})
+        # An explicitly identified TV switching channels cannot invalidate the
+        # other viewers or reclaim its old session through a delayed request.
+        self.assertEqual(self.fetch_manifest(token, first, "mine")[0], 200)
+        self.assertEqual(self.fetch_tv_url(mine_url)[0], 409)
+        self.assertEqual(self.fetch_tv_url(parents_url)[0], 200)
+        self.assertEqual(len([r for r in self.registry.monitor_snapshot()[1]["multi_cdn"]
+                              if r["tuned"]]), 1)
+
+    def test_primary_multi_output_legacy_shared_link_keeps_both_channels(self):
+        token = self.enable_primary_multi_output()
+        first, second = self.base_manager.order
+        self.fill_cache(self.base_manager.start(first), "one")
+        self.fill_cache(self.base_manager.start(second), "two")
+        paths = [f"{self.base}/{token}/channel/{cid}/index.m3u8" for cid in (first, second)]
+        for _ in range(3):
+            with ThreadPoolExecutor(max_workers=2) as requests:
+                results = list(requests.map(self.fetch_tv_url, paths))
+            self.assertEqual([status for status, _ in results], [200, 200])
+        self.assertEqual(len(self.registry.tunings), 2)
+        self.assertEqual(len(self.base_manager.active), 2)
+
+    def test_primary_multi_output_never_evicts_an_active_channel_at_capacity(self):
+        token = self.enable_primary_multi_output()
+        playlist = PLAYLIST + '#EXTINF:-1 group-title="News",Channel C\nhttps://provider.invalid/c\n'
+        token = self.configure_backup(1, playlist)
+        manager = self.registry.resolve(token)[0]
+        first, second, third = manager.order
+        for cid, prefix in ((first, "one"), (second, "two")):
+            self.fill_cache(manager.start(cid), prefix)
+            self.assertEqual(self.fetch_manifest(token, cid, prefix)[0], 200)
+        self.assertEqual(self.fetch_manifest(token, third, "three")[0], 503)
+        self.assertEqual(set(manager.active), {first, second})
+        self.assertEqual(self.fetch_manifest(token, first, "one")[0], 200)
+        self.assertEqual(self.fetch_manifest(token, second, "two")[0], 200)
+        # A third device cannot evict either viewer, but the first device can
+        # deliberately switch its own channel while the second keeps playing.
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            pending = requests.submit(self.fetch_manifest, token, third, "one")
+            worker = self.wait_for_pending_manifest(manager, third, pending)
+            self.fill_cache(worker, "three")
+            self.assertEqual(pending.result(timeout=2)[0], 200)
+        self.assertEqual(set(manager.active), {second, third})
+        self.assertEqual(self.fetch_manifest(token, second, "two")[0], 200)
 
     def test_retune_releases_both_unused_standbys_immediately(self):
         for slot in (2, 3):

@@ -845,9 +845,9 @@ def main(argv=None):
     for cid in dict.fromkeys(prewarm):
         manager.start(cid, pinned=True)
     from iptv_profiles import ProfileStore
-    from iptv_profile_gateway import ProfileRegistry
+    from iptv_profile_gateway import create_profile_registry
     store = ProfileStore(args.profiles_dir, args.playlist, args.epg_file, args.token_file)
-    profile_registry = ProfileRegistry(
+    profile_registry = create_profile_registry(
         store, manager, token, args.epg_file,
         dict(delay=args.delay, timeout=args.timeout, poll=args.poll,
              cache_mib=args.cache_mib, max_streams=args.max_streams,
