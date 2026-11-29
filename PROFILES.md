@@ -66,3 +66,6 @@ Expected: Admin 200, both services active, directory permissions `drwx------`.
 - A provider's limit on simultaneous streams still applies to each provider account. Each new cabinet has a one-channel gateway limit; this is not a bypass of subscription limits.
 - Source updates are validated before saving, but replacing cabinet 1's M3U immediately switches its playlist contents; do so when live TV interruption is acceptable.
 - The admin password is still one shared administrator login; these three **cabinet profiles are not three separate administrator accounts**.
+
+### Safe EPG trials
+Run `nice -n 10 python3 -B iptv_profile_jobs.py --slot 2 --dry-run` (optionally with `--extra-epg-source`). This builds a temporary candidate, compares valid listings and channel coverage with the published guide at a single UTC instant, reports added/lost channel counts and examples, then deletes the candidate. No EPG publication, M3U refresh, profile error-marker change or playback restart. The normal generation lock still serializes the job; downloads and temporary disk usage are real. The baseline can contain listings from an earlier refresh, so differences are not necessarily attributable solely to the proposed source or matcher.
