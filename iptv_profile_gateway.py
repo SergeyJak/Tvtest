@@ -321,7 +321,7 @@ class ProfileRegistry:
     def _prune_failovers(self, now: float):
         """Release old channel buffers after its TV session ends."""
         for home, tuning in list(self.tunings.items()):
-            if now - tuning.mux.last_request >= SESSION_IDLE_SECONDS:
+            if self._native_cabin(home) or now - tuning.mux.last_request >= SESSION_IDLE_SECONDS:
                 self._end_tuning(home)
         for key, mux in list(self.failovers.items()):
             if now - mux.last_request > 70:
@@ -357,6 +357,10 @@ class ProfileRegistry:
                     worker.pending_requests += 1
             return ManifestSelection(tuning, worker, playlist)
 
+    def _native_cabin(self, slot):
+        """An explicitly isolated multi-TV cabinet must not share CDN tunings."""
+        return slot in (1, 2, 3) and (self.store.directory / f"multicdn-native-{slot}").exists()
+
     def _failover_enabled(self):
         return not self.closed and not (self.store.directory / "multicdn.disabled").exists()
 
@@ -375,6 +379,9 @@ class ProfileRegistry:
             home = self._slot_for_token(token)
             owner = self.routes.get(token)
             if home is None or owner is None or cid not in owner[0].channels:
+                return None
+            if self._native_cabin(home):
+                self._end_tuning(home)
                 return None
             manager = owner[0]
             wanted = manager.channels[cid]
@@ -459,6 +466,9 @@ class ProfileRegistry:
             slot = profile["slot"]
             if slot == home:
                 continue
+            if self._native_cabin(slot):
+                unavailable[slot] = {"state": "NATIVE_CABIN"}
+                continue
             route = self.routes.get(profile["token"])
             if not route:
                 unavailable[slot] = {"state": "NOT_CONFIGURED"}
@@ -541,7 +551,7 @@ class ProfileRegistry:
         with self.lock:
             self._prune_failovers(time.monotonic())
             slot = self._slot_for_token(token)
-            return self.failovers.get((slot, cid)) if slot is not None else None
+            return self.failovers.get((slot, cid)) if slot is not None and not self._native_cabin(slot) else None
 
     def _reports_for_cabin(self, home, name):
         result = []
@@ -577,7 +587,7 @@ class ProfileRegistry:
             load = {slot: 0 for slot in (1, 2, 3)}
             for home, tuning in self.tunings.items():
                 mux = tuning.mux
-                if enabled and mux.history and mux.source_slot is not None:
+                if enabled and not self._native_cabin(home) and mux.history and mux.source_slot is not None:
                     load[mux.source_slot] += 1
                     viewers.setdefault(mux.source_stream, []).append(home)
 
@@ -597,7 +607,7 @@ class ProfileRegistry:
                 reports = self._reports_for_cabin(home, profile["name"])
                 tuning = self.tunings.get(home)
                 for report in reports:
-                    report["tuned"] = enabled and report["tuned"]
+                    report["tuned"] = enabled and not self._native_cabin(home) and report["tuned"]
                     report["source_viewer_load"] = load
                     if report["tuned"]:
                         usage = self._guest_usage(tuning.mux.home_slot, now)
@@ -615,8 +625,8 @@ class ProfileRegistry:
                         "seconds_since_last_probe": round(now - old.last_request, 1), "sources": [],
                     })
                 status["multi_cdn"] = reports
-                diagnostic = self._diagnostics(token, home, profiles, enabled)
-                if enabled:
+                diagnostic = self._diagnostics(token, home, profiles, enabled and not self._native_cabin(home))
+                if enabled and not self._native_cabin(home):
                     for cabin in diagnostic["cabins"]:
                         if cabin["slot"] == home:
                             cabin["playing"] = tuning is not None
@@ -635,7 +645,7 @@ class ProfileRegistry:
             for row in profiles:
                 if row["token"] == token:
                     enabled = not (self.store.directory / "multicdn.disabled").exists()
-                    return self._diagnostics(token, row["slot"], profiles, enabled)
+                    return self._diagnostics(token, row["slot"], profiles, enabled and not self._native_cabin(row["slot"]))
             return None
 
     def _diagnostics(self, token, home, profiles, enabled):
