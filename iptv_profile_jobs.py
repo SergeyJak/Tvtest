@@ -226,7 +226,7 @@ def main():
     p.add_argument("--legacy-playlist", type=Path, default=Path("forgpt.m3u8"))
     p.add_argument("--legacy-token-file", type=Path, default=Path(".iptv_gateway_token"))
     p.add_argument("--legacy-epg", type=Path, default=Path("epg.xml.gz"))
-    p.add_argument("--slot", type=int, choices=(1, 2, 3))
+    p.add_argument("--slot", type=int, choices=(1, 2, 3, 4))
     p.add_argument("--extra-epg-source", action="append", default=[],
                    help="One-time supplementary XMLTV URL (repeat up to three)")
     p.add_argument("--dry-run", action="store_true",
@@ -245,7 +245,7 @@ def main():
         p.error("--m3u-only requires --refresh-m3u")
     store = ProfileStore(args.profiles_dir, args.legacy_playlist,
                          args.legacy_epg, args.legacy_token_file)
-    result = run_update(store, [args.slot] if args.slot else [1, 2, 3],
+    result = run_update(store, [args.slot] if args.slot else [1, 2, 3, 4],
                         refresh_m3u=args.refresh_m3u, m3u_only=args.m3u_only, extra_sources=args.extra_epg_source,
                         dry_run=args.dry_run)
     # Output contains only numeric slot IDs and generic status codes.
