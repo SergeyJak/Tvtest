@@ -49,6 +49,73 @@ class StreamingEpgTests(unittest.TestCase):
             self.assertEqual({p.findtext("title") for p in root.findall("programme")},
                              {"Новости"})
 
+    def test_identical_listing_enrichment_preserves_first_source_and_icons(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            first, second, output = tmp / "first.xml", tmp / "second.xml", tmp / "out.xml.gz"
+            first.write_bytes(guide())
+            second.write_bytes(guide().replace(
+                b'</display-name>', b'</display-name><icon src="https://images.example/logo.png"/>'
+            ).replace(b'</title>', '</title><desc lang="ru">Описание выпуска</desc>'.encode()))
+            report = build_epg(PLAYLIST, [str(first), str(second)], output)
+            self.assertEqual(report["programmes"], 2)
+            self.assertEqual(report["descriptions_enriched"], 2)
+            self.assertEqual(report["programmes_with_descriptions"], 2)
+            self.assertEqual(report["channels_with_icons"], 2)
+            root = ET.fromstring(gzip.decompress(output.read_bytes()))
+            self.assertEqual([p.findtext("desc") for p in root.findall("programme")],
+                             ["Описание выпуска"] * 2)
+            self.assertEqual(root.find("channel/icon").get("src"), "https://images.example/logo.png")
+
+    def test_description_never_overrides_original_or_conflicting_broadcast(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            first, second, output = tmp / "first.xml", tmp / "second.xml", tmp / "out.xml"
+            original = guide()
+            first.write_bytes(original)
+            for competing in (guide("Different"), original.replace(b'20261123', b'20261124')):
+                second.write_bytes(competing.replace(b'</title>', b'</title><desc>Wrong</desc>'))
+                report = build_epg(PLAYLIST, [str(first), str(second)], output)
+                self.assertEqual(report["descriptions_enriched"], 0)
+                self.assertEqual(report["programmes_with_descriptions"], 0)
+                self.assertIsNone(ET.parse(output).find("programme/desc"))
+            first.write_bytes(original.replace(b'</title>', b'</title><desc>Original</desc>'))
+            second.write_bytes(original.replace(b'</title>', b'</title><desc>Other</desc>'))
+            report = build_epg(PLAYLIST, [str(first), str(second)], output)
+            self.assertEqual(report["descriptions_enriched"], 0)
+            self.assertEqual(ET.parse(output).findtext("programme/desc"), "Original")
+
+    def test_fallback_duplicates_enrich_only_the_winning_priority(self):
+        playlist = '#EXTM3U\n#EXTINF:-1 tvg-id="missing",Россия 24 HD\nhttps://example.invalid/stream'
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            first, second, output = tmp / "first.xml", tmp / "second.xml", tmp / "out.xml"
+            first.write_bytes(guide())
+            second.write_bytes(guide().replace(b'</title>', b'</title><desc>Fallback detail</desc>'))
+            report = build_epg(playlist, [str(first), str(second)], output)
+            self.assertEqual(report["descriptions_enriched"], 1)
+            self.assertEqual(report["programmes_with_descriptions"], 1)
+            self.assertEqual(ET.parse(output).findtext("programme/desc"), "Fallback detail")
+            exact = tmp / "exact.xml"
+            exact.write_bytes(guide("Exact", channel="missing"))
+            report = build_epg(playlist, [str(first), str(second), str(exact)], output)
+            self.assertEqual(report["descriptions_enriched"], 0)
+            self.assertEqual(ET.parse(output).findtext("programme/title"), "Exact")
+            self.assertIsNone(ET.parse(output).find("programme/desc"))
+
+    def test_unsafe_icons_are_not_exported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            source, output = tmp / "source.xml", tmp / "out.xml"
+            for url in ("https://images.example/logo.png?token=secret",
+                        "https://user:secret@images.example/logo.png",
+                        "http://images.example/logo.png"):
+                source.write_bytes(guide().replace(b'</display-name>',
+                    ('</display-name><icon src="' + url + '"/>').encode()))
+                report = build_epg(PLAYLIST, [str(source)], output)
+                self.assertEqual(report["channels_with_icons"], 0)
+                self.assertIsNone(ET.parse(output).find("channel/icon"))
+
     def test_invalid_guide_never_overwrites_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:
             tmp = Path(folder)
