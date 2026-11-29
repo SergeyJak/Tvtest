@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from iptv_multi import MultiGateway, channels_from_text, make_multi_handler
 from iptv_profiles import ProfileStore, ProfileError
-from iptv_profile_gateway import ManifestCheckpoint, ProfileRegistry
+from iptv_profile_gateway import ManifestCheckpoint, ProfileRegistry, create_profile_registry
 from iptv_profile_jobs import generate_for_slot
 from iptv_telemetry import Telemetry, query_incidents, export_incident_rows
 
@@ -843,7 +843,7 @@ class ThreeCabinetTests(unittest.TestCase):
 
     def reopen_gateway(self):
         self.registry.close()
-        self.registry = ProfileRegistry(self.store, self.base_manager, self.legacy_token.read_text(),
+        self.registry = create_profile_registry(self.store, self.base_manager, self.legacy_token.read_text(),
                                         self.legacy_epg, dict(max_streams=2, startup_wait=3))
         self.server.RequestHandlerClass = make_multi_handler(
             self.base_manager, self.legacy_token.read_text(), profile_registry=self.registry)
@@ -1155,6 +1155,10 @@ class ThreeCabinetTests(unittest.TestCase):
             gw.delay = gw.startup_reserve = 0
             gw.last_progress = gw.last_segment_download = time.time()
             gw._fast_start_at = 0
+
+    def test_registry_factory_preserves_proven_default(self):
+        self.reopen_gateway()
+        self.assertIs(type(self.registry), ProfileRegistry)
 
     def enable_primary_multi_output(self):
         (self.store.directory / "multi-output-1.enabled").touch()
