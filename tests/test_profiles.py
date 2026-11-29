@@ -1317,6 +1317,55 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertGreater(tuning.reserve_retry_after[2], time.monotonic())
         self.assertEqual(mux.source_slot, 4)
 
+    def start_on_single_reserve(self, multi):
+        tokens, managers = self.single_reserve_setup(multi)
+        cid = managers[4].order[0]
+        mux, workers = self.registry.failover_for(tokens[4], cid)
+        slot, reserve = next((slot, worker) for slot, worker in workers if slot != 4)
+        self.fill_cache(reserve, "reserve")
+        self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+        self.assertEqual(mux.source_slot, slot)
+        tuning = self.registry.tunings[4]
+        tuning.reserve_since -= 300
+        return tokens[4], cid, managers, tuning, reserve
+
+    def test_stale_serving_reserve_publishes_cached_video_before_cold_replacement(self):
+        token, cid, _, tuning, reserve = self.start_on_single_reserve(False)
+        gw = reserve.gateway
+        with gw.lock:
+            gw.cache[6] = (6.0, b"still playable")
+            gw.latest = 6
+            gw.last_segment_download -= 100
+        tuning.mux.last_progress -= 100
+        tuning.reserve_bad_since = time.monotonic() - 100
+        status, playlist = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        segment = next(line for line in reversed(playlist.splitlines()) if line.startswith("/"))
+        with urllib.request.urlopen(self.base + segment, timeout=4) as reply:
+            self.assertEqual(reply.read(), b"still playable")
+        self.assertIs(tuning.mux.source_stream, reserve)
+        self.assertFalse(gw.stop.is_set())
+
+    def test_fresh_download_with_frozen_playlist_rotates_to_advancing_reserve(self):
+        token, cid, managers, tuning, reserve = self.start_on_single_reserve(True)
+        mux = tuning.mux
+        next_number = mux.next_sequence
+        other_slot = next(slot for slot in managers if slot not in (4, mux.source_slot))
+        self.fill_cache(managers[other_slot].start(cid), "replacement")
+        mux.last_progress -= 100
+        self.assertEqual(self.fetch_manifest(token, cid)[0], 200)
+        self.assertIs(mux.source_stream, reserve)
+        self.assertIsNotNone(tuning.reserve_bad_since)
+        tuning.reserve_bad_since -= 100
+        status, playlist = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        self.assertIn("#EXT-X-DISCONTINUITY\n", playlist)
+        self.assertGreater(mux.next_sequence, next_number)
+        self.assertEqual(mux.source_slot, other_slot)
+        segment = next(line for line in reversed(playlist.splitlines()) if line.startswith("/"))
+        with urllib.request.urlopen(self.base + segment, timeout=4) as reply:
+            self.assertTrue(reply.read().startswith(b"replacement-"))
+
     def test_single_reserve_keeps_owner_priority_and_limits_foreign_claims(self):
         tokens, managers = self.single_reserve_setup(True)
         first, second = managers[1].order

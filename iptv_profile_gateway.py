@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from iptv_profiles import ProfileStore, atomic_private_write
-from iptv_cdn_failover import FailoverMux, SESSION_IDLE_SECONDS, MAX_GUESTS_PER_SOURCE
+from iptv_cdn_failover import FailoverMux, PUBLISH_STALL_SECONDS, SESSION_IDLE_SECONDS, MAX_GUESTS_PER_SOURCE
 
 if TYPE_CHECKING:
     from iptv_multi import ActiveStream, MultiGateway
@@ -536,7 +536,15 @@ class ProfileRegistry:
             slot, manager, worker = previous
             _, current_manager, _, current_worker, health = candidates[slot]
             if manager is current_manager and worker is current_worker:
-                if health["fresh"]:
+                mux = tuning.mux
+                stalled = bool(mux.history and now - mux.last_progress >= PUBLISH_STALL_SECONDS)
+                # A stale download can still feed the TV from cache. Conversely
+                # a fresh download may never advance the published HLS window.
+                if worker is mux.source_stream:
+                    usable = not stalled or mux.has_unpublished(worker)
+                else:
+                    usable = health["fresh"] and (not stalled or mux.has_unpublished(worker))
+                if usable:
                     tuning.reserve_bad_since = None
                     chosen = slot
                 elif now - tuning.reserve_since < max(RESERVE_WARMUP_SECONDS, manager.startup_reserve + 20):
@@ -549,7 +557,8 @@ class ProfileRegistry:
                     else:
                         alternatives = [s for s in candidates if s != slot
                                         and tuning.reserve_retry_after.get(s, 0) <= now
-                                        and candidates[s][0][0] > 0]
+                                        and candidates[s][0][0] > 0
+                                        and (candidates[s][3] is None or mux.has_unpublished(candidates[s][3]))]
                         if alternatives:
                             tuning.reserve_retry_after[slot] = now + RESERVE_RETRY_SECONDS
                             chosen = max(alternatives, key=lambda s: candidates[s][0])
