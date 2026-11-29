@@ -567,6 +567,22 @@ class ProfileRegistry:
                     return self._reports_for_cabin(row["slot"], row["name"])
             return None
 
+    def _monitor_viewers(self, tuning, now):
+        """Admin-only pseudonyms; never expose raw device IDs, IPs or user agents."""
+        result = []
+        home = tuning.mux.home_slot
+        for player, seen in tuning.players.items():
+            if now - seen >= SESSION_IDLE_SECONDS:
+                continue
+            explicit = isinstance(player, str)
+            identity = json.dumps([home, "device" if explicit else "legacy", player],
+                                  ensure_ascii=False, separators=(",", ":"))
+            viewer_id = hmac.digest(self.store.monitor_token.encode("utf-8"),
+                                    identity.encode("utf-8"), "sha256")[:12].hex()
+            result.append({"id": viewer_id, "identified": explicit,
+                           "last_seen_seconds": round(max(0, now - seen), 1)})
+        return sorted(result, key=lambda row: row["id"])
+
     def monitor_snapshot(self):
         """Read all cabinets under the same routing lock. Requires the admin credential."""
         with self.lock:
@@ -600,6 +616,7 @@ class ProfileRegistry:
                     report["tuned"] = enabled and report["tuned"]
                     report["source_viewer_load"] = load
                     if report["tuned"]:
+                        report["viewer_devices"] = self._monitor_viewers(tuning, now)
                         usage = self._guest_usage(tuning.mux.home_slot, now)
                         sources = []
                         for slot, worker in tuning.candidates():
