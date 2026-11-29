@@ -1223,6 +1223,15 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(set(manager.active), {first, second})
         self.assertEqual(self.fetch_manifest(token, first, "one")[0], 200)
         self.assertEqual(self.fetch_manifest(token, second, "two")[0], 200)
+        # A third device cannot evict either viewer, but the first device can
+        # deliberately switch its own channel while the second keeps playing.
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            pending = requests.submit(self.fetch_manifest, token, third, "one")
+            worker = self.wait_for_pending_manifest(manager, third, pending)
+            self.fill_cache(worker, "three")
+            self.assertEqual(pending.result(timeout=2)[0], 200)
+        self.assertEqual(set(manager.active), {second, third})
+        self.assertEqual(self.fetch_manifest(token, second, "two")[0], 200)
 
     def test_retune_releases_both_unused_standbys_immediately(self):
         for slot in (2, 3):
