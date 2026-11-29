@@ -420,6 +420,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     report["tuned"] = enabled and report["tuned"]
                     report["source_viewer_load"] = load
                     if report["tuned"]:
+                        report["viewer_devices"] = self._monitor_viewers(tuning, now)
                         usage = self._guest_usage(tuning.mux.home_slot, now, exclude_channel=tuning.mux.channel_id)
                         sources = []
                         for slot, worker in tuning.candidates():
