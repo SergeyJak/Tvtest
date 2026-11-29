@@ -588,14 +588,17 @@ def make_multi_handler(manager: MultiGateway, token: str,
                 except ValueError:
                     return self.respond(400, b"Invalid playback parameters", "text/plain", head)
                 player = device or self.viewer_signature()
+                native_channel = (profile_registry is not None and
+                                  getattr(profile_registry, "native_channel_enabled", lambda *_: False)(active_token, cid))
                 selection = (profile_registry.begin_manifest(active_token, cid, player, session=session, denial=denial)
-                             if profile_registry is not None else None)
+                             if profile_registry is not None and not native_channel else None)
                 if (selection is not None and selection.superseded) or (session and selection is None):
                     return self.respond(409, b"Channel selection changed", "text/plain", head)
                 if selection is None:
                     tuning = None
                     raw = None
-                    stream = request_manager.start(cid, denial=denial)
+                    stream = (profile_registry.start_native_channel(active_token, cid, denial=denial)
+                              if native_channel else request_manager.start(cid, denial=denial))
                     if stream is not None:
                         with request_manager.lock:
                             stream.pending_requests += 1
