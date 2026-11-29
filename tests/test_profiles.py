@@ -1156,6 +1156,34 @@ class ThreeCabinetTests(unittest.TestCase):
             gw.last_progress = gw.last_segment_download = time.time()
             gw._fast_start_at = 0
 
+    def test_uniform_capacity_two_streams_in_every_cabinet(self):
+        (self.store.directory / "two-streams-per-cabinet.enabled").touch()
+        (self.store.directory / "multi-output-1.enabled").touch()
+        self.reopen_gateway()
+        tokens = [self.configure_backup(slot) for slot in (1, 2, 3)]
+        for token in tokens:
+            manager = self.registry.resolve(token)[0]
+            self.assertEqual(manager.max_streams, 2)
+            first, second = manager.order
+            self.assertIsNotNone(manager.start(first))
+            self.assertIsNotNone(manager.start(second))
+            self.assertEqual(len(manager.active), 2)
+        status = self.admin_state().gateway_status()
+        self.assertEqual(status["max_streams"], 6)
+        self.assertEqual(status["active_streams"], 6)
+
+    def test_uniform_capacity_keeps_other_viewer_on_dedicated_cabinet(self):
+        (self.store.directory / "two-streams-per-cabinet.enabled").touch()
+        self.reopen_gateway()
+        token = self.configure_backup(2)
+        manager = self.registry.resolve(token)[0]
+        first, second = manager.order
+        self.fill_cache(manager.start(first), "one")
+        self.assertEqual(self.fetch_manifest(token, first, "first-tv")[0], 200)
+        self.assertEqual(self.fetch_manifest(token, second, "another-tv")[0], 503)
+        self.assertEqual(self.fetch_manifest(token, first, "first-tv")[0], 200)
+        self.assertFalse(manager.active[first].gateway.stop.is_set())
+
     def test_registry_factory_preserves_proven_default(self):
         self.reopen_gateway()
         self.assertIs(type(self.registry), ProfileRegistry)
