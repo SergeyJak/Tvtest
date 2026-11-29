@@ -456,6 +456,11 @@ class ProfileRegistry:
                 unavailable[home] = {"state": "STREAM_LIMIT", **(denial or {})}
             sources.update(reserves)
             dropped = set(tuning.sources.values()) - set(sources.values())
+            if self.single_reserve:
+                prior_reserve = {slot: pair for slot, pair in tuning.sources.items() if slot != home}
+                if prior_reserve != reserves:
+                    tuning.reserve_since = now
+                    tuning.reserve_bad_since = None
             tuning.sources = sources
             tuning.unavailable = unavailable
             self._release_unused(dropped)
@@ -534,7 +539,7 @@ class ProfileRegistry:
                 if health["fresh"]:
                     tuning.reserve_bad_since = None
                     chosen = slot
-                elif now - tuning.reserve_since < RESERVE_WARMUP_SECONDS:
+                elif now - tuning.reserve_since < max(RESERVE_WARMUP_SECONDS, manager.startup_reserve + 20):
                     chosen = slot
                 else:
                     if tuning.reserve_bad_since is None:
@@ -556,7 +561,7 @@ class ProfileRegistry:
             if eligible:
                 chosen = max(eligible, key=lambda slot: candidates[slot][0])
 
-        if previous is not None:
+        if previous is not None and not ready_only:
             slot, manager, worker = previous
             if (chosen != slot or candidates[slot][1] is not manager
                     or candidates[slot][3] is not worker):
@@ -584,9 +589,6 @@ class ProfileRegistry:
                 if worker is None:
                     unavailable[chosen] = {"state": "STREAM_LIMIT", **capacity}
                     return {}, unavailable
-        if tuning is not None and previous != (chosen, manager, worker):
-            tuning.reserve_since = now
-            tuning.reserve_bad_since = None
         return {chosen: (manager, worker)}, unavailable
 
     def _reserves(self, home, owner, wanted, *, ready_only=False):
