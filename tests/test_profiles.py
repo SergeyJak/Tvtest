@@ -77,11 +77,12 @@ class ThreeCabinetTests(unittest.TestCase):
 
     def test_primary_original_token_preserved_and_other_slots_empty(self):
         profiles = self.store.public_profiles("https://tv.example.test")
-        self.assertEqual(len(profiles), 3)
+        self.assertEqual(len(profiles), 4)
         self.assertEqual(profiles[0]["m3u"],
                          "https://tv.example.test/stable-original-token-abcdef/channels.m3u")
         self.assertIsNone(profiles[1]["m3u"])
         self.assertIsNone(profiles[2]["m3u"])
+        self.assertIsNone(profiles[3]["m3u"])
         with self.request("stable-original-token-abcdef", "channels.m3u") as response:
             self.assertEqual(response.read().decode().count("#EXTINF:"), 2)
         tokens = [row["token"] for row in self.store.all()]
@@ -393,7 +394,7 @@ class ThreeCabinetTests(unittest.TestCase):
             status = json.load(response)
         self.assertIn("multi_cdn_diagnostics", status)
         cabins = status["multi_cdn_diagnostics"]["cabins"]
-        self.assertEqual([cabin["name"] for cabin in cabins], ["Основной", "Кабинет 2", "Кабинет 3"])
+        self.assertEqual([cabin["name"] for cabin in cabins], ["Основной", "Кабинет 2", "Кабинет 3", "Кабинет 4"])
         self.assertNotIn("PRIVATE_KEY", json.dumps(status))
         self.assertNotIn("provider.example", json.dumps(status))
         self.assertTrue(status["multi_cdn_diagnostics"]["primary_channel_found"])
@@ -1156,11 +1157,77 @@ class ThreeCabinetTests(unittest.TestCase):
             gw.last_progress = gw.last_segment_download = time.time()
             gw._fast_start_at = 0
 
+    def test_existing_three_cabinets_migrate_without_changing_tokens_or_settings(self):
+        self.configure_backup(2)
+        self.configure_backup(3, OTHER)
+        original = json.loads(self.store.path.read_text())
+        original["profiles"] = original["profiles"][:3]
+        data = json.dumps(original, ensure_ascii=False).encode()
+        self.store.path.write_bytes(data)
+        snapshots = {slot: self.store.snapshot_path(slot).read_bytes() for slot in (2, 3)}
+        migrated = ProfileStore(self.store.directory, self.legacy,
+                                self.legacy_epg, self.legacy_token)
+        self.assertEqual(migrated.all()[:3], original["profiles"])
+        self.assertEqual(migrated.monitor_token, original["monitor_token"])
+        backup = self.store.directory / "profiles.pre-cabinet-4.json"
+        self.assertEqual(backup.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        fourth = migrated.get(4)
+        self.assertNotIn(fourth["token"], {row["token"] for row in original["profiles"]})
+        self.assertFalse(migrated.configured(fourth))
+        for slot, previous in snapshots.items():
+            self.assertEqual(migrated.snapshot_path(slot).read_bytes(), previous)
+        reopened = ProfileStore(self.store.directory, self.legacy,
+                                self.legacy_epg, self.legacy_token)
+        self.assertEqual(reopened.all(), migrated.all())
+        self.assertEqual(backup.read_bytes(), data)
+
+    def check_fourth_isolation(self):
+        fourth = self.configure_backup(4)
+        primary = self.store.get(1)["token"]
+        backup = self.configure_backup(2)
+        cid = self.base_manager.order[0]
+        owner = self.registry.resolve(fourth)[0]
+        first_mux, first_workers = self.registry.failover_for(primary, cid)
+        self.assertNotIn(4, dict(first_workers))
+        self.assertEqual(len(owner.active), 0)
+        self.fill_cache(dict(first_workers)[1], "parents")
+        self.assertEqual(self.fetch_manifest(primary, cid)[0], 200)
+        fourth_mux, fourth_workers = self.registry.failover_for(fourth, cid)
+        self.assertEqual([slot for slot, _ in fourth_workers], [4])
+        self.fill_cache(dict(fourth_workers)[4], "mine")
+        code, manifest = self.fetch_manifest(fourth, cid)
+        self.assertEqual(code, 200)
+        segment = next(line for line in manifest.splitlines() if line.startswith("/"))
+        with urllib.request.urlopen(self.base + segment, timeout=3) as response:
+            self.assertTrue(response.read().startswith(b"mine-"))
+        self.assertEqual(fourth_mux.source_slot, 4)
+        self.assertIs(self.registry.existing_failover(primary, cid), first_mux)
+        self.assertEqual(self.fetch_manifest(primary, cid)[0], 200)
+        self.assertFalse(dict(first_workers)[1].gateway.stop.is_set())
+        self.assertEqual(owner.telemetry_channel_id(cid), "p4:" + cid)
+        with self.request(fourth, "channels.m3u") as response:
+            playlist = response.read().decode()
+        self.assertIn(fourth, playlist)
+        self.assertNotIn(primary, playlist)
+        self.assertNotIn(backup, playlist)
+        status = self.admin_state().gateway_status()
+        self.assertTrue(any(x["profile_slot"] == 4 for x in status["streams"]))
+        self.assertTrue(any(x["home_cabinet"] == 4 and x["selected_cabinet"] == 4
+                            for x in status["multi_cdn"]))
+
+    def test_fourth_cabinet_has_independent_playback_and_no_cross_cabinet_mirrors(self):
+        self.check_fourth_isolation()
+
+    def test_fourth_cabinet_isolated_with_primary_multi_output_enabled(self):
+        self.enable_primary_multi_output()
+        self.check_fourth_isolation()
+
     def test_uniform_capacity_two_streams_in_every_cabinet(self):
         (self.store.directory / "two-streams-per-cabinet.enabled").touch()
         (self.store.directory / "multi-output-1.enabled").touch()
         self.reopen_gateway()
-        tokens = [self.configure_backup(slot) for slot in (1, 2, 3)]
+        tokens = [self.configure_backup(slot) for slot in (1, 2, 3, 4)]
         for token in tokens:
             manager = self.registry.resolve(token)[0]
             self.assertEqual(manager.max_streams, 2)
@@ -1169,8 +1236,8 @@ class ThreeCabinetTests(unittest.TestCase):
             self.assertIsNotNone(manager.start(second))
             self.assertEqual(len(manager.active), 2)
         status = self.admin_state().gateway_status()
-        self.assertEqual(status["max_streams"], 6)
-        self.assertEqual(status["active_streams"], 6)
+        self.assertEqual(status["max_streams"], 8)
+        self.assertEqual(status["active_streams"], 8)
 
     def test_uniform_capacity_keeps_other_viewer_on_dedicated_cabinet(self):
         (self.store.directory / "two-streams-per-cabinet.enabled").touch()
