@@ -7,6 +7,10 @@ never holds the entire source feed, programme catalogue or output in RAM.
 from __future__ import annotations
 
 import gzip
+import datetime as dt
+import zlib
+from http.client import HTTPException
+from functools import lru_cache
 import copy
 import re
 import unicodedata
@@ -90,12 +94,31 @@ def description_present(programme):
     return any("".join(node.itertext()).strip() for node in programme.findall("desc"))
 
 
+@lru_cache(maxsize=8192)
+def broadcast_time(value):
+    """Canonical UTC instant for equivalent XMLTV timestamps."""
+    m = re.fullmatch(r"(\d{12}(?:\d{2})?)\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})?", (value or "").strip())
+    if not m:
+        return None
+    digits, zone = m.groups()
+    if len(digits) == 12:
+        digits += "00"
+    if zone in (None, "UTC", "GMT", "Z"):
+        zone = "+0000"
+    try:
+        return dt.datetime.strptime(digits + zone, "%Y%m%d%H%M%S%z").astimezone(dt.timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
 def enrich_programme(original, incoming):
     """Never replace the winning schedule or borrow metadata from a different show."""
     def title(node):
         return unicodedata.normalize("NFKC", " ".join((node.findtext("title") or "").split())).casefold()
-    if (not original.get("stop") or original.get("stop") != incoming.get("stop")
-            or original.get("start") != incoming.get("start")
+    start, stop = broadcast_time(original.get("start")), broadcast_time(original.get("stop"))
+    if (not start or not stop or stop <= start
+            or stop != broadcast_time(incoming.get("stop"))
+            or start != broadcast_time(incoming.get("start"))
             or not title(original) or title(original) != title(incoming)):
         return False
     if description_present(original) or not description_present(incoming):
@@ -242,8 +265,14 @@ def build_epg(playlist: str, sources: list[str], output: Path,
                                 if source_id not in source_ids:
                                     source_ids[source_id] = candidates_for(source_id)
                                 candidates = source_ids[source_id]
-                                start = item.get("start")
-                                if start and item.findtext("title") and candidates:
+                                original_start = item.get("start")
+                                instant = broadcast_time(original_start)
+                                start = instant or original_start
+                                valid = True
+                                if supplemental:
+                                    stop = broadcast_time(item.get("stop"))
+                                    valid = bool(instant and stop and stop > instant)
+                                if valid and start and item.findtext("title") and candidates:
                                     described = int(description_present(item))
                                     for channel_id, priority in candidates:
                                         item.set("channel", channel_id)
@@ -309,7 +338,7 @@ def build_epg(playlist: str, sources: list[str], output: Path,
                                     if not supplemental:
                                         db.commit()
                                     print(f"Scanned {scanned:,} listings; matched {programmes:,}", flush=True)
-                except (OSError, ValueError, EOFError, ET.ParseError):
+                except (OSError, ValueError, EOFError, ET.ParseError, HTTPException, zlib.error):
                     if not supplemental:
                         raise
                     db.execute("ROLLBACK TO supplemental")
