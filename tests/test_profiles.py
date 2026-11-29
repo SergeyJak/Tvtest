@@ -932,6 +932,51 @@ class ThreeCabinetTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + segment, timeout=3) as response:
             self.assertTrue(response.read())
 
+    def test_isolated_cabinet_supports_two_channels_without_shared_cdn_tuning(self):
+        primary = self.configure_backup(1)
+        second = self.configure_backup(2)
+        third = self.configure_backup(3)
+        manager = self.registry.resolve(primary)[0]
+        first, other = manager.order
+        (self.store.directory / "multicdn-native-1").touch()
+
+        # Both TV manifest requests take the independent native path.
+        self.assertIsNone(self.registry.begin_manifest(primary, first, "tv-one"))
+        first_worker = manager.start(first)
+        self.assertIsNone(self.registry.begin_manifest(primary, other, "tv-two"))
+        other_worker = manager.start(other)
+        self.assertIsNot(first_worker, other_worker)
+        self.assertIs(manager.start(first), first_worker)
+        self.assertFalse(first_worker.gateway.stop.is_set())
+        self.assertFalse(other_worker.gateway.stop.is_set())
+        self.assertNotIn(1, self.registry.tunings)
+
+        # Another cabin cannot borrow either isolated worker.
+        mux, candidates = self.registry.failover_for(second, first, player="parent-tv")
+        self.assertEqual([slot for slot, _ in candidates], [2, 3])
+        self.assertEqual(mux.home_slot, 2)
+        self.assertIsNone(self.registry.existing_failover(primary, first))
+        self.assertFalse(self.registry.pilot_diagnostics(primary)["enabled"])
+        self.assertTrue(self.registry.pilot_diagnostics(second)["enabled"])
+        snapshot = self.registry.monitor_snapshot()
+        self.assertEqual(len(snapshot[1]["streams"]), 2)
+        self.assertFalse(snapshot[1]["multi_cdn_diagnostics"]["enabled"])
+        self.assertTrue(snapshot[3]["multi_cdn_diagnostics"]["enabled"])
+
+    def test_isolation_releases_previous_cabinet_tuning_and_reserves(self):
+        primary = self.configure_backup(1)
+        self.configure_backup(2)
+        self.configure_backup(3)
+        manager = self.registry.resolve(primary)[0]
+        first = manager.order[0]
+        mux, candidates = self.registry.failover_for(primary, first, player="tv-one")
+        self.assertEqual(len(candidates), 3)
+        (self.store.directory / "multicdn-native-1").touch()
+        self.assertIsNone(self.registry.begin_manifest(primary, first, "tv-one"))
+        self.assertNotIn(1, self.registry.tunings)
+        self.assertTrue(all(worker.gateway.stop.is_set() for _, worker in candidates[1:]))
+        self.assertFalse(candidates[0][1].gateway.stop.is_set())
+
     def test_disabling_multicdn_allows_the_native_launch_of_an_old_channel(self):
         token = self.configure_backup(2)
         manager = self.registry.resolve(token)[0]
