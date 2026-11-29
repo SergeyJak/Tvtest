@@ -487,3 +487,6 @@ provider HLS URLs and avoids mixing stale video segments after URL rotation.
 The admin's **Ошибки и зависания** page can export all filtered events
 as CSV and clear the incident table after confirmation without altering
 viewing history. See [TELEMETRY.md](TELEMETRY.md).
+
+### EPG metadata enrichment
+The streaming XMLTV builder retains first-source schedule priority. Later matching listings can supply a missing description only when channel, start, stop and normalized title match; conflicting schedules and already-present descriptions are unchanged. Safe HTTPS channel icons from direct matches are retained. Build reports include programme description coverage, enriched count and icon coverage. Winning listings are staged in a temporary SQLite database, so extra temporary disk space is required; the existing published guide is replaced atomically only after a successful build. Single-source cabinets benefit from duplicate listings and icons where present; absent metadata requires additional compatible source feeds.
