@@ -1201,6 +1201,36 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(len([r for r in self.registry.monitor_snapshot()[1]["multi_cdn"]
                               if r["tuned"]]), 1)
 
+    def test_monitor_distinguishes_shared_link_viewers_without_exposing_device_ids(self):
+        token = self.enable_primary_multi_output()
+        first, second = self.base_manager.order
+        self.fill_cache(self.base_manager.start(first), "one")
+        self.fill_cache(self.base_manager.start(second), "two")
+        for cid, device in ((first, "private-parents-tv"), (second, "private-my-tv"),
+                            (first, "private-third-tv")):
+            self.assertEqual(self.fetch_manifest(token, cid, device)[0], 200)
+        reports = self.registry.monitor_snapshot()[1]["multi_cdn"]
+        active = {r["channel_id"]: r for r in reports if r["tuned"]}
+        self.assertEqual(len(active[first]["viewer_devices"]), 2)
+        self.assertEqual(len(active[second]["viewer_devices"]), 1)
+        viewers = active[first]["viewer_devices"] + active[second]["viewer_devices"]
+        self.assertEqual(len({v["id"] for v in viewers}), 3)
+        self.assertTrue(all(v["identified"] for v in viewers))
+        self.assertNotIn("private-parents-tv", json.dumps(reports))
+        with self.request(token, "status") as response:
+            public = json.load(response)
+        self.assertNotIn("viewer_devices", json.dumps(public))
+        self.assertNotIn(viewers[0]["id"], json.dumps(public))
+        state = self.admin_state()
+        renamed = viewers[0]["id"]
+        state.rename_viewer({"id": renamed, "name": "Родители"})
+        overview = state.overview()
+        names = {v["id"]: v["name"] for r in overview["multi_cdn"]
+                 for v in r.get("viewer_devices", [])}
+        self.assertEqual(names[renamed], "Родители")
+        self.assertEqual(self.admin_state()._viewer_labels()[renamed], "Родители")
+        self.assertEqual(len(self.base_manager.active), 2)
+
     def test_primary_multi_output_legacy_shared_link_keeps_both_channels(self):
         token = self.enable_primary_multi_output()
         first, second = self.base_manager.order
