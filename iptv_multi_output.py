@@ -281,6 +281,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             return tuning.mux, tuning.candidates()
 
     def _reserves(self, home, owner, wanted, *, ready_only=False):
+        if self.single_reserve:
+            return self._single_reserve(home, owner, wanted, ready_only=ready_only)
         sources = {}
         unavailable = {}
         usage = self._guest_usage(home, time.monotonic(), exclude_channel=wanted.id) if ready_only else {}
