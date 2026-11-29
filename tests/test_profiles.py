@@ -258,6 +258,61 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(self.store.get(2)["source_url"], "")
         self.assertFalse(self.store.snapshot_path(2).exists())
 
+    def test_epg_dry_run_compares_without_publishing_or_changing_error_marker(self):
+        import contextlib
+        import io
+        from iptv_profile_jobs import run_update
+        ids = [c.id for c in channels_from_text(PLAYLIST)]
+
+        def guide(channel_ids):
+            return gzip.compress(("<tv>" + "".join(
+                f'<programme channel="{cid}" start="20200101000000 +0000" '
+                f'stop="20990101000000 +0000"><title>News</title><desc>Details</desc></programme>'
+                for cid in channel_ids) + "</tv>").encode())
+
+        with patch("iptv_profiles.download_playlist", return_value=PLAYLIST):
+            self.store.update(2, "Trial", "https://example.org/playlist")
+        live = self.store.epg_path(2)
+        previous = guide(ids[:1])
+        live.write_bytes(previous)
+        marker = self.store.epg_error_path(2)
+        marker.write_text("old marker")
+        config = self.store.path.read_bytes()
+        snapshot = self.store.snapshot_path(2).read_bytes()
+
+        def candidate(playlist, sources, destination, aliases, **kwargs):
+            Path(destination).write_bytes(guide(ids[1:]))
+            return {"channels_with_epg": 1}
+
+        output = io.StringIO()
+        with patch.object(self.store, "guide_source", return_value="https://example.org/guide"), \
+             patch("iptv_profile_jobs.validate_source_url", side_effect=lambda url: url), \
+             patch("iptv_epg_stream.build_epg", side_effect=candidate), \
+             contextlib.redirect_stdout(output):
+            result = run_update(self.store, [2], dry_run=True)
+        self.assertEqual(result[2], "dry_run_complete")
+        report = json.loads(output.getvalue())
+        self.assertFalse(report["published"])
+        self.assertEqual(report["baseline"]["channels_current"], 1)
+        self.assertEqual(report["candidate"]["channels_current"], 1)
+        self.assertEqual(report["changes"]["epg"]["added"], 1)
+        self.assertEqual(report["changes"]["epg"]["lost"], 1)
+        self.assertEqual(report["changes"]["epg"]["lost_examples"], ["Channel A"])
+        self.assertEqual(live.read_bytes(), previous)
+        self.assertEqual(marker.read_text(), "old marker")
+        self.assertEqual(self.store.path.read_bytes(), config)
+        self.assertEqual(self.store.snapshot_path(2).read_bytes(), snapshot)
+        with patch.object(self.store, "guide_source", return_value="https://example.org/guide"), \
+             patch("iptv_profile_jobs.validate_source_url", side_effect=lambda url: url), \
+             patch("iptv_epg_stream.build_epg", side_effect=OSError("failed")):
+            failed = run_update(self.store, [2], dry_run=True)
+        self.assertEqual(failed[2], "failed")
+        self.assertEqual(live.read_bytes(), previous)
+        self.assertEqual(marker.read_text(), "old marker")
+        self.assertFalse(list(self.store.directory.glob(".epg-2-*.gz")))
+        with self.assertRaises(ValueError):
+            run_update(self.store, [2], dry_run=True, refresh_m3u=True)
+
     def test_epg_is_generated_for_the_correct_cabinet_only(self):
         xml = (b'<tv><channel id="guide-c">'
                b'<display-name>Channel C</display-name></channel>'
