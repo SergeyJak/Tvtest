@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hmac
 import secrets
 import threading
 import time
@@ -131,8 +132,6 @@ class MultiOutputProfileRegistry(ProfileRegistry):
     def _selected_guest_workers(self, home):
         return {tuning.mux.source_stream for tuning in self.tunings.values()
                 if tuning.mux.home_slot != home and tuning.mux.source_slot == home}
-
-    @staticmethod
 
     def begin_manifest(self, token: str, cid: str, player: str | tuple[str, str], *, session=None, denial=None):
         """Select and first publish atomically with respect to other tunings."""
