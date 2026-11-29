@@ -86,13 +86,13 @@ class Tuning:
     unavailable: dict = field(default_factory=dict)
     blocked_reason: tuple | None = None
     reported_switch: dict | None = None
-    player_limit: int = 2
 
     def note_player(self, player, now):
         if player is not None:
             self.players.pop(player, None)
             self.players[player] = now
-            if len(self.players) > self.player_limit:
+            # The two most recent distinct players suffice to detect overlap.
+            if len(self.players) > 2:
                 del self.players[next(iter(self.players))]
 
     def diagnostics(self, usage, now):
@@ -171,11 +171,7 @@ class ProfileRegistry:
         self.managers = {}  # slot -> (revision, manager)
         self.routes = {}
         self.failovers = {}  # (home cabin, channel ID) => isolated virtual HLS timeline
-        # Explicit opt-in, read at startup: preserve the dedicated-cabinet
-        # behavior and existing session checkpoints until the pilot is enabled.
-        self.multi_output = (store.directory / "multi-output-1.enabled").exists()
-        self.multi_devices = {}
-        self.tunings: dict[int | tuple[int, str], Tuning] = {}
+        self.tunings: dict[int, Tuning] = {}
         self.history = {slot: {} for slot in (1, 2, 3)}
         self.next_sequences = {}  # Resume numbering after the video cache expires.
         self.checkpoints = {slot: ManifestCheckpoint.load(self._checkpoint_path(slot))
@@ -184,41 +180,8 @@ class ProfileRegistry:
         self.legacy_detached = False
         self._reload()
 
-    def _session_key(self, home, cid):
-        return (home, cid) if self.multi_output and home == 1 else home
-
-    def _checkpoint_path(self, key):
-        suffix = f"{key[0]}-{key[1]}" if isinstance(key, tuple) else str(key)
-        return self.store.directory / f"manifest-session-{suffix}.json"
-
-    def _checkpoint_for(self, key):
-        if key not in self.checkpoints:
-            self.checkpoints[key] = ManifestCheckpoint.load(self._checkpoint_path(key))
-        return self.checkpoints[key]
-
-    def _end_cabin(self, home):
-        for key, tuning in list(self.tunings.items()):
-            if tuning.mux.home_slot == home:
-                self._end_tuning(key)
-        if home == 1:
-            self.multi_devices.clear()
-
-    def _note_multi_device(self, key, player, now):
-        # Legacy clients may share IP/UA, so only explicit device IDs can
-        # authoritatively identify a TV changing channel.
-        if not isinstance(key, tuple) or not isinstance(player, str):
-            return
-        self.multi_devices.pop(player, None)
-        self.multi_devices[player] = key[1]
-        if len(self.multi_devices) > 256:
-            self.multi_devices.pop(next(iter(self.multi_devices)))
-        for old_key, old in list(self.tunings.items()):
-            if old_key == key or old.mux.home_slot != key[0]:
-                continue
-            if player in old.players:
-                old.players.pop(player, None)
-                if not any(now - seen < SESSION_IDLE_SECONDS for seen in old.players.values()):
-                    self._end_tuning(old_key)
+    def _checkpoint_path(self, home):
+        return self.store.directory / f"manifest-session-{home}.json"
 
     def _reload(self):
         # Check the small config file, not the 2MB channel snapshots or EPG.
@@ -281,7 +244,7 @@ class ProfileRegistry:
                     thread.start()
                     if cached:
                         cached[1].close()
-                    self._end_cabin(slot)
+                    self._end_tuning(slot)
                 guide = self.store.guide_path(row)
                 if not self.store.guide_source(row):
                     guide = None
@@ -289,7 +252,6 @@ class ProfileRegistry:
             for slot in list(self.managers):
                 if slot not in live_slots:
                     self.managers.pop(slot)[1].close()
-                self._end_cabin(slot)
             self.routes = routes
 
     def resolve(self, token: str):
@@ -343,8 +305,8 @@ class ProfileRegistry:
                 previous.mux.source_stream = None
 
     def _selected_guest_workers(self, home):
-        return {tuning.mux.source_stream for tuning in self.tunings.values()
-                if tuning.mux.home_slot != home and tuning.mux.source_slot == home}
+        return {tuning.mux.source_stream for slot, tuning in self.tunings.items()
+                if slot != home and tuning.mux.source_slot == home}
 
     @staticmethod
     def _start_on_reserve(mux, reserves, now):
@@ -377,11 +339,7 @@ class ProfileRegistry:
         with self.lock:
             if session is not None:
                 home = self._slot_for_token(token)
-                key = self._session_key(home, cid)
-                saved = self._checkpoint_for(key) if home is not None else None
-                if (isinstance(key, tuple) and isinstance(player, str)
-                        and self.multi_devices.get(player, cid) != cid):
-                    return ManifestSelection(superseded=True)
+                saved = self.checkpoints.get(home)
                 if (saved is None or saved.channel_id != cid or not isinstance(player, str)
                         or not hmac.compare_digest(saved.manifest_id(player), session)):
                     return ManifestSelection(superseded=True)
@@ -391,7 +349,7 @@ class ProfileRegistry:
             mux, candidates = selection
             if mux is None:
                 return ManifestSelection()  # All usable slots are busy.
-            tuning = self.tunings[self._session_key(mux.home_slot, mux.channel_id)]
+            tuning = self.tunings[mux.home_slot]
             worker = dict(candidates).get(mux.home_slot)
             playlist = self.publish_failover(mux, token, request=tuning, player=player)
             if worker is not None:
@@ -422,9 +380,7 @@ class ProfileRegistry:
             wanted = manager.channels[cid]
             now = time.monotonic()
             self._prune_failovers(now)
-            session_key = self._session_key(home, cid)
-            multi = isinstance(session_key, tuple)
-            tuning = self.tunings.get(session_key)
+            tuning = self.tunings.get(home)
             retuning = tuning is not None and tuning.mux.channel_id != cid
             dedicated = player is not None and manager.prefer_owner_tuning and manager.max_streams == 1
             superseded = None
@@ -439,30 +395,6 @@ class ProfileRegistry:
                 if retuning and isinstance(player, str) and player in tuning.players and home in tuning.sources:
                     superseded = tuning.sources[home][1]
                 protected = self._selected_guest_workers(home)
-            if multi:
-                # Never reclaim a live primary-channel worker merely because
-                # another TV requested a different channel.
-                protected = {worker for other in self.tunings.values()
-                             for source_manager, worker in other.sources.values()
-                             if source_manager is manager and not worker.standby}
-                # A known device may reclaim its own previous channel when
-                # capacity is full, but only if no other active viewer or
-                # cabinet relies on that worker. Anonymous devices never
-                # evict each other based on an ambiguous IP/UA signature.
-                previous_cid = self.multi_devices.get(player) if isinstance(player, str) else None
-                previous = self.tunings.get((home, previous_cid)) if previous_cid != cid else None
-                if previous is not None and player in previous.players:
-                    other_viewers = any(other != player and now - seen < SESSION_IDLE_SECONDS
-                                        for other, seen in previous.players.items())
-                    old_source = previous.sources.get(home)
-                    if old_source is not None and old_source[0] is manager and not other_viewers:
-                        old_worker = old_source[1]
-                        shared = any(other is not previous and any(
-                            source_worker is old_worker for _, source_worker in other.sources.values())
-                            for other in self.tunings.values())
-                        if not shared:
-                            superseded = old_worker
-                            protected.discard(old_worker)
             worker = manager.start(cid, denial=denial, superseded=superseded,
                                    protected=protected, count_denial=False)
             if worker is None and not dedicated:
@@ -474,7 +406,7 @@ class ProfileRegistry:
             key = (home, cid)
             mux = self.failovers.get(key)
             new_mux = mux is None
-            checkpoint = self._checkpoint_for(session_key)
+            checkpoint = self.checkpoints[home]
             resuming = checkpoint is not None and checkpoint.channel_id == cid
             if new_mux:
                 first_sequence = self.next_sequences.get(key, 1)
@@ -496,18 +428,17 @@ class ProfileRegistry:
             if tuning is None or retuning:
                 if not resuming:
                     checkpoint = ManifestCheckpoint(cid, secrets.token_bytes(32))
-                checkpoint.reserve(self._checkpoint_path(session_key), mux.next_sequence)
-                self.checkpoints[session_key] = checkpoint
-                self._end_tuning(session_key, reserves.values() if require_ready else ())
+                checkpoint.reserve(self._checkpoint_path(home), mux.next_sequence)
+                self.checkpoints[home] = checkpoint
+                self._end_tuning(home, reserves.values() if require_ready else ())
                 if new_mux:
                     self.next_sequences.pop(key, None)
                     self.history[home].pop(cid, None)
                     self.failovers[key] = mux
                 elif not require_ready:
                     mux.restart_session(time.monotonic())
-                tuning = self.tunings[session_key] = Tuning(mux, manager, checkpoint, player_limit=32 if multi else 2)
+                tuning = self.tunings[home] = Tuning(mux, manager, checkpoint)
             tuning.note_player(player, now)
-            self._note_multi_device(session_key, player, now)
             if not require_ready:
                 reserves, unavailable = self._reserves(home, manager, wanted)
             sources = {home: (manager, worker)} if worker is not None else {}
@@ -523,7 +454,7 @@ class ProfileRegistry:
     def _reserves(self, home, owner, wanted, *, ready_only=False):
         sources = {}
         unavailable = {}
-        usage = self._guest_usage(home, time.monotonic(), exclude_channel=wanted.id) if ready_only else {}
+        usage = self._guest_usage(home, time.monotonic()) if ready_only else {}
         for profile in self.store.all():
             slot = profile["slot"]
             if slot == home:
@@ -560,18 +491,14 @@ class ProfileRegistry:
         """
         with self.lock:
             now = time.monotonic()
-            key = self._session_key(mux.home_slot, mux.channel_id)
-            current = self.tunings.get(key)
+            current = self.tunings.get(mux.home_slot)
             if current is None or current.mux is not mux or (request is not None and current is not request):
                 return None  # An earlier manifest request finished warming after a retune.
-            if (isinstance(key, tuple) and isinstance(player, str)
-                    and self.multi_devices.get(player, mux.channel_id) != mux.channel_id):
-                return None
             current.note_player(player, now)
-            usage = self._guest_usage(mux.home_slot, now, exclude_channel=mux.channel_id)
+            usage = self._guest_usage(mux.home_slot, now)
             playlist = mux.playlist(token, current.candidates(), now=now, usage=usage)
             if playlist:
-                current.checkpoint.reserve(self._checkpoint_path(key), mux.next_sequence)
+                current.checkpoint.reserve(self._checkpoint_path(mux.home_slot), mux.next_sequence)
             if playlist and mux.source_slot != mux.home_slot:
                 selected = current.sources.get(mux.source_slot)
                 if selected is not None:
@@ -590,22 +517,19 @@ class ProfileRegistry:
         """Decide cancellation and timeout diagnostics against the same tuning."""
         with self.lock:
             home = tuning.mux.home_slot
-            if self.tunings.get(self._session_key(home, tuning.mux.channel_id)) is not tuning:
+            if self.tunings.get(home) is not tuning:
                 return True, {}
             if timed_out and tuning.manager.telemetry is not None:
                 now = time.monotonic()
-                return False, tuning.diagnostics(self._guest_usage(home, now, exclude_channel=tuning.mux.channel_id), now)
+                return False, tuning.diagnostics(self._guest_usage(home, now), now)
             return False, {}
 
-    def _guest_usage(self, home, now, *, exclude_channel=None):
+    def _guest_usage(self, home, now):
         usage = {}
         for tuning in self.tunings.values():
             other = tuning.mux
             slot = other.source_slot
-            same_session = other.home_slot == home and (
-                not isinstance(self._session_key(home, other.channel_id), tuple)
-                or exclude_channel is None or other.channel_id == exclude_channel)
-            if (not same_session and other.history and slot not in (None, other.home_slot)
+            if (other.home_slot != home and other.history and slot not in (None, other.home_slot)
                     and now - other.last_request < SESSION_IDLE_SECONDS):
                 usage[slot] = usage.get(slot, 0) + 1
         return usage
@@ -621,15 +545,12 @@ class ProfileRegistry:
 
     def _reports_for_cabin(self, home, name):
         result = []
-        for (owner_slot, cid), mux in self.failovers.items():
+        tuning = self.tunings.get(home)
+        for (owner_slot, _), mux in self.failovers.items():
             if owner_slot != home:
                 continue
-            tuning = self.tunings.get(self._session_key(home, cid))
             status = mux.status()
             status["tuned"] = tuning is not None and tuning.mux is mux
-            if status["tuned"]:
-                status["viewer_count"] = max(1, sum(time.monotonic() - seen < SESSION_IDLE_SECONDS
-                                                     for seen in tuning.players.values()))
             status["home_name"] = name
             for source in status["sources"]:
                 if source["cabinet"] == home:
@@ -654,9 +575,8 @@ class ProfileRegistry:
             enabled = not (self.store.directory / "multicdn.disabled").exists()
             viewers = {}
             load = {slot: 0 for slot in (1, 2, 3)}
-            for tuning in self.tunings.values():
+            for home, tuning in self.tunings.items():
                 mux = tuning.mux
-                home = mux.home_slot
                 if enabled and mux.history and mux.source_slot is not None:
                     load[mux.source_slot] += 1
                     viewers.setdefault(mux.source_stream, []).append(home)
@@ -675,12 +595,12 @@ class ProfileRegistry:
                     for stream in status["streams"]:
                         stream["viewers"] = sorted(viewers.get(manager.active[stream["id"]], []))
                 reports = self._reports_for_cabin(home, profile["name"])
+                tuning = self.tunings.get(home)
                 for report in reports:
-                    tuning = self.tunings.get(self._session_key(home, report["channel_id"]))
                     report["tuned"] = enabled and report["tuned"]
                     report["source_viewer_load"] = load
                     if report["tuned"]:
-                        usage = self._guest_usage(tuning.mux.home_slot, now, exclude_channel=tuning.mux.channel_id)
+                        usage = self._guest_usage(tuning.mux.home_slot, now)
                         sources = []
                         for slot, worker in tuning.candidates():
                             if worker not in health:
@@ -699,7 +619,7 @@ class ProfileRegistry:
                 if enabled:
                     for cabin in diagnostic["cabins"]:
                         if cabin["slot"] == home:
-                            cabin["playing"] = any(t.mux.home_slot == home for t in self.tunings.values())
+                            cabin["playing"] = tuning is not None
                 status["multi_cdn_diagnostics"] = diagnostic
                 result[home] = status
             return result
@@ -768,3 +688,11 @@ class ProfileRegistry:
                 manager.close()
             self.managers.clear()
             self.routes.clear()
+
+
+def create_profile_registry(store, *args, **kwargs):
+    """Keep the proven route as default; opt in to the isolated pilot."""
+    if (store.directory / "multi-output-1.enabled").exists():
+        from iptv_multi_output import MultiOutputProfileRegistry
+        return MultiOutputProfileRegistry(store, *args, **kwargs)
+    return ProfileRegistry(store, *args, **kwargs)
