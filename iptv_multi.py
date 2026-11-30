@@ -857,10 +857,14 @@ def main(argv=None):
         p.error("No channels found")
     if len({c.id for c in channels}) != len(channels):
         p.error("Channel ID collision")
+    from iptv_profiles import ProfileStore
+    from iptv_profile_gateway import create_profile_registry
+    store = ProfileStore(args.profiles_dir, args.playlist, args.epg_file, args.token_file)
+    legacy_limit = store.get(1).get("max_streams", args.max_streams)
     telemetry = Telemetry(args.telemetry_db) if args.telemetry_db else None
     manager = MultiGateway(channels, args.playlist, private_url, args.delay,
                            args.timeout, args.poll, args.cache_mib,
-                           args.max_streams, args.idle_seconds,
+                           legacy_limit, args.idle_seconds,
                            args.startup_wait, args.switch_grace, args.startup_reserve,
                            telemetry=telemetry, require_startup_reserve=args.require_startup_reserve)
     try:
@@ -873,7 +877,7 @@ def main(argv=None):
         if len(found) != 1:
             p.error(f"Expected exactly one prewarm channel named {name!r}, got {len(found)}")
         prewarm.append(found[0].id)
-    if len(set(prewarm)) > args.max_streams:
+    if len(set(prewarm)) > legacy_limit:
         p.error("More prewarm channels than max-streams")
     # Preserve old /TOKEN/index.m3u8 and /TOKEN/segment/NN.ts links
     # only when the operator explicitly selects a known legacy channel.
@@ -881,9 +885,6 @@ def main(argv=None):
         manager.legacy_channel_id = prewarm[0]
     for cid in dict.fromkeys(prewarm):
         manager.start(cid, pinned=True)
-    from iptv_profiles import ProfileStore
-    from iptv_profile_gateway import create_profile_registry
-    store = ProfileStore(args.profiles_dir, args.playlist, args.epg_file, args.token_file)
     profile_registry = create_profile_registry(
         store, manager, token, args.epg_file,
         dict(delay=args.delay, timeout=args.timeout, poll=args.poll,
