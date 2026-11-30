@@ -92,8 +92,35 @@ def channels_from_text(text: str) -> list[Channel]:
     return _catalogue(result)
 
 
+class UpstreamSlots:
+    """Resizable admission gate. Existing permit holders drain normally."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.in_use = 0
+        self.condition = threading.Condition()
+
+    def acquire(self, timeout=None):
+        with self.condition:
+            if not self.condition.wait_for(lambda: self.in_use < self.limit, timeout):
+                return False
+            self.in_use += 1
+            return True
+
+    def release(self):
+        with self.condition:
+            if self.in_use <= 0:
+                raise ValueError("Upstream permit released twice")
+            self.in_use -= 1
+            self.condition.notify_all()
+
+    def resize(self, limit):
+        with self.condition:
+            self.limit = limit
+            self.condition.notify_all()
+
+
 class ActiveStream:
-    def __init__(self, channel: Channel, gateway: Gateway, slots: threading.BoundedSemaphore,
+    def __init__(self, channel: Channel, gateway: Gateway, slots: UpstreamSlots,
                  pinned: bool = False, standby: bool = False):
         self.channel = channel
         self.delivery_generation = str(time.monotonic_ns())
@@ -105,7 +132,7 @@ class ActiveStream:
         self.worker = threading.Thread(target=self._run, args=(slots,), daemon=True)
         self.worker.start()
 
-    def _run(self, slots: threading.BoundedSemaphore):
+    def _run(self, slots: UpstreamSlots):
         # A replaced worker may still be reading from the provider.
         while not self.gateway.stop.is_set():
             if slots.acquire(timeout=0.25):
@@ -140,7 +167,7 @@ class MultiGateway:
         self.poll = poll
         self.cache_mib = cache_mib
         self.max_streams = max_streams
-        self.upstream_slots = threading.BoundedSemaphore(max_streams)
+        self.upstream_slots = UpstreamSlots(max_streams)
         self.idle_seconds = idle_seconds
         self.startup_wait = startup_wait
         self.startup_reserve = min(startup_reserve, delay)
@@ -160,6 +187,14 @@ class MultiGateway:
         self.catalog_requests = 0
         self.legacy_manifest_requests = 0
         self.legacy_segment_requests = 0
+
+    def set_max_streams(self, limit):
+        # Do not destroy a worker or its cached HLS window to change capacity.
+        # If already over the new limit, no additional upstream can acquire
+        # a permit until existing downloads finish and workers drain.
+        with self.lock:
+            self.upstream_slots.resize(limit)
+            self.max_streams = limit
 
     def set_channels(self, channels: list[Channel]):
         self.channels = {c.id: c for c in channels}
@@ -777,7 +812,7 @@ def main(argv=None):
                    help="Generated private XMLTV gzip file served at /TOKEN/epg.xml.gz")
     p.add_argument("--playlist-url-env", default=None)
     p.add_argument("--profiles-dir", type=Path, default=Path(".iptv_profiles"),
-                   help="Owner-only persisted four-TV-profile configuration")
+                   help="Owner-only persisted five-TV-profile configuration")
     args = p.parse_args(argv)
     if (args.profiles_dir / "two-streams-per-cabinet.enabled").exists():
         args.max_streams = 2
