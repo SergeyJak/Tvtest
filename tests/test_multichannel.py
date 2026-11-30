@@ -500,8 +500,46 @@ class MultiChannelTests(unittest.TestCase):
         self.manager.sweep()
         self.assertIn(first.id, self.manager.active)
 
+    def test_denied_retune_preserves_both_viewers_while_over_limit(self):
+        a, b = self.channels
+        c, = multi.channels_from_entries([("C", "", "https://example.test/c")])
+        self.manager.set_channels([a, b, c])
+        first, second = self.manager.start(a.id), self.manager.start(b.id)
+        self.manager.set_max_streams(1)
+        denial = {}
+        self.assertIsNone(self.manager.start(c.id, superseded=first, protected={second}, denial=denial))
+        self.assertEqual(denial["max_streams"], 1)
+        self.assertEqual(self.manager.active, {a.id: first, b.id: second})
+        self.assertFalse(first.gateway.stop.is_set())
+        self.assertFalse(second.gateway.stop.is_set())
+        second.accessed -= self.manager.idle_seconds + 1
+        self.assertIsNotNone(self.manager.start(c.id, superseded=first))
+        self.assertEqual(set(self.manager.active), {c.id})
+
 
 class MultiChannelStartupTests(unittest.TestCase):
+    def test_saved_primary_limit_bounds_prewarm_and_keeps_first_alias(self):
+        from iptv_profiles import ProfileStore
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "local.m3u"
+            path.write_text("#EXTM3U\n#EXTINF:-1,A\nhttps://example.test/a\n"
+                            "#EXTINF:-1,B\nhttps://example.test/b\n", encoding="utf-8")
+            profiles, token = root / "profiles", root / "token"
+            store = ProfileStore(profiles, path, None, token)
+            store.update(1, store.get(1)["name"], max_streams=1)
+            def check_startup(manager, *args):
+                self.assertEqual(list(manager.active), [manager.order[0]])
+                self.assertTrue(manager.active[manager.order[0]].pinned)
+                self.assertEqual(manager.legacy_channel_id, manager.order[0])
+            with patch.object(multi.Gateway, "run", lambda gw: gw.stop.wait(2)), \
+                 patch.object(multi, "make_multi_handler", side_effect=check_startup) as handler, \
+                 patch.object(multi, "ThreadingHTTPServer"), patch("builtins.print"):
+                self.assertEqual(multi.main(["--playlist", str(path), "--profiles-dir", str(profiles),
+                                             "--token-file", str(token), "--max-streams", "2",
+                                             "--prewarm", "A", "--prewarm", "B"]), 0)
+                handler.assert_called_once()
+
     def test_remote_failure_falls_back_to_local_catalog(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "local.m3u"

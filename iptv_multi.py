@@ -255,6 +255,11 @@ class MultiGateway:
                     stream.standby = False  # Real viewers take precedence.
                 return stream
             self.sweep_locked()
+            # During a live limit reduction, replacing one worker cannot
+            # admit a new channel. Let existing viewers finish normally.
+            if len(self.active) > self.max_streams:
+                self.record_capacity_denial(denial, count=count_denial)
+                return None
             if len(self.active) >= self.max_streams and not standby:
                 # The cabinet owner can reclaim a standby even while a guest
                 # uses it. The guest mux keeps published segments and can
@@ -860,7 +865,8 @@ def main(argv=None):
     from iptv_profiles import ProfileStore
     from iptv_profile_gateway import create_profile_registry
     store = ProfileStore(args.profiles_dir, args.playlist, args.epg_file, args.token_file)
-    legacy_limit = store.get(1).get("max_streams", args.max_streams)
+    primary_profile = store.get(1)
+    legacy_limit = primary_profile.get("max_streams", args.max_streams)
     telemetry = Telemetry(args.telemetry_db) if args.telemetry_db else None
     manager = MultiGateway(channels, args.playlist, private_url, args.delay,
                            args.timeout, args.poll, args.cache_mib,
@@ -877,13 +883,17 @@ def main(argv=None):
         if len(found) != 1:
             p.error(f"Expected exactly one prewarm channel named {name!r}, got {len(found)}")
         prewarm.append(found[0].id)
-    if len(set(prewarm)) > legacy_limit:
-        p.error("More prewarm channels than max-streams")
+    prewarm = list(dict.fromkeys(prewarm))
+    if len(prewarm) > legacy_limit:
+        if "max_streams" not in primary_profile:
+            p.error("More prewarm channels than max-streams")
+        print(f"Cabinet 1 stream limit allows prewarming only the first {legacy_limit} channels.")
+        prewarm = prewarm[:legacy_limit]
     # Preserve old /TOKEN/index.m3u8 and /TOKEN/segment/NN.ts links
     # only when the operator explicitly selects a known legacy channel.
     if prewarm:
         manager.legacy_channel_id = prewarm[0]
-    for cid in dict.fromkeys(prewarm):
+    for cid in prewarm:
         manager.start(cid, pinned=True)
     profile_registry = create_profile_registry(
         store, manager, token, args.epg_file,
