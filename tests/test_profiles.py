@@ -77,12 +77,14 @@ class ThreeCabinetTests(unittest.TestCase):
 
     def test_primary_original_token_preserved_and_other_slots_empty(self):
         profiles = self.store.public_profiles("https://tv.example.test")
-        self.assertEqual(len(profiles), 4)
+        self.assertEqual(len(profiles), 5)
         self.assertEqual(profiles[0]["m3u"],
                          "https://tv.example.test/stable-original-token-abcdef/channels.m3u")
         self.assertIsNone(profiles[1]["m3u"])
         self.assertIsNone(profiles[2]["m3u"])
         self.assertIsNone(profiles[3]["m3u"])
+        self.assertIsNone(profiles[4]["m3u"])
+        self.assertEqual(profiles[4]["max_streams"], 1)
         with self.request("stable-original-token-abcdef", "channels.m3u") as response:
             self.assertEqual(response.read().decode().count("#EXTINF:"), 2)
         tokens = [row["token"] for row in self.store.all()]
@@ -418,7 +420,7 @@ class ThreeCabinetTests(unittest.TestCase):
             status = json.load(response)
         self.assertIn("multi_cdn_diagnostics", status)
         cabins = status["multi_cdn_diagnostics"]["cabins"]
-        self.assertEqual([cabin["name"] for cabin in cabins], ["Основной", "Кабинет 2", "Кабинет 3", "Кабинет 4"])
+        self.assertEqual([cabin["name"] for cabin in cabins], ["Основной", "Кабинет 2", "Кабинет 3", "Кабинет 4", "Кабинет 5"])
         self.assertNotIn("PRIVATE_KEY", json.dumps(status))
         self.assertNotIn("provider.example", json.dumps(status))
         self.assertTrue(status["multi_cdn_diagnostics"]["primary_channel_found"])
@@ -1395,6 +1397,76 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual([slot for slot, _ in workers], [4])
         self.fill_cache(dict(workers)[4], "isolated")
         self.assertEqual(self.fetch_manifest(token, cid)[0], 200)
+
+    def test_existing_four_cabinets_migrate_preserving_every_setting(self):
+        fourth = self.configure_backup(4)
+        self.store.update(4, "Sergey", max_streams=1)
+        original = json.loads(self.store.path.read_text())
+        original["profiles"] = original["profiles"][:4]
+        data = json.dumps(original, ensure_ascii=False).encode()
+        self.store.path.write_bytes(data)
+        migrated = ProfileStore(self.store.directory, self.legacy,
+                                self.legacy_epg, self.legacy_token)
+        self.assertEqual(migrated.all()[:4], original["profiles"])
+        self.assertEqual(migrated.monitor_token, original["monitor_token"])
+        self.assertEqual(migrated.get(4)["token"], fourth)
+        self.assertEqual((self.store.directory / "profiles.pre-cabinet-5.json").read_bytes(), data)
+        fifth = migrated.get(5)
+        self.assertEqual(fifth["max_streams"], 1)
+        self.assertFalse(migrated.configured(fifth))
+        self.assertNotIn(fifth["token"], {row["token"] for row in original["profiles"]})
+
+    def test_five_configurable_cabinets_have_seven_total_slots(self):
+        tokens, managers = self.single_reserve_setup(True)
+        tokens[5] = self.configure_backup(5)
+        managers[5] = self.registry.resolve(tokens[5])[0]
+        self.assertEqual(managers[5].max_streams, 1)
+        for slot, limit in ((1, 1), (2, 2), (3, 2), (4, 1), (5, 1)):
+            before = self.store.get(slot)
+            self.store.update(slot, before["name"], max_streams=limit)
+            manager = self.registry.resolve(tokens[slot])[0]
+            self.assertIs(manager, managers[slot])
+            self.assertEqual(manager.max_streams, limit)
+            self.assertEqual(self.store.get(slot)["revision"], before["revision"])
+            self.assertEqual(self.store.get(slot)["token"], before["token"])
+        self.assertEqual(self.admin_state().gateway_status()["max_streams"], 7)
+        cid = managers[5].order[0]
+        mux, workers = self.registry.failover_for(tokens[5], cid)
+        self.assertEqual(len(workers), 2)
+        self.assertIn(5, dict(workers))
+        self.fill_cache(dict(workers)[5], "fifth")
+        self.assertEqual(self.fetch_manifest(tokens[5], cid)[0], 200)
+        self.assertEqual(mux.source_slot, 5)
+        self.assertEqual(managers[5].telemetry_channel_id(cid), "p5:" + cid)
+        self.assertIsNone(managers[5].start(managers[5].order[1], standby=True))
+        self.assertFalse(dict(workers)[5].gateway.stop.is_set())
+
+    def test_capacity_change_does_not_replace_manager_or_existing_worker(self):
+        token = self.configure_backup(4)
+        manager = self.registry.resolve(token)[0]
+        first, second = manager.order
+        worker = manager.start(first)
+        self.fill_cache(worker, "live")
+        self.assertEqual(self.fetch_manifest(token, first)[0], 200)
+        self.store.update(4, "Sergey", max_streams=2)
+        self.assertIs(self.registry.resolve(token)[0], manager)
+        self.assertIs(manager.active[first], worker)
+        self.assertEqual(manager.max_streams, 2)
+        self.assertIsNotNone(manager.start(second, standby=True))
+        self.store.update(4, "Sergey", max_streams=1)
+        self.assertIs(self.registry.resolve(token)[0], manager)
+        self.assertEqual(manager.max_streams, 1)
+        self.assertFalse(worker.gateway.stop.is_set())
+        self.assertEqual(self.fetch_manifest(token, first)[0], 200)
+
+    def test_live_limit_change_for_legacy_primary(self):
+        token = self.store.get(1)["token"]
+        worker = self.base_manager.start(self.base_manager.order[0])
+        self.store.update(1, "Основной", max_streams=1)
+        self.assertIs(self.registry.resolve(token)[0], self.base_manager)
+        self.assertEqual(self.base_manager.max_streams, 1)
+        self.assertFalse(worker.gateway.stop.is_set())
+        self.assertIsNone(self.base_manager.start(self.base_manager.order[1], standby=True))
 
     def test_uniform_capacity_two_streams_in_every_cabinet(self):
         (self.store.directory / "two-streams-per-cabinet.enabled").touch()
