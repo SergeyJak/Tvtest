@@ -16,6 +16,26 @@ from unittest.mock import Mock, patch
 import iptv_multi as multi
 
 
+
+class UpstreamSlotsTests(unittest.TestCase):
+    def test_resize_drains_existing_permits_before_admitting_new_workers(self):
+        from iptv_multi import UpstreamSlots
+        slots = UpstreamSlots(2)
+        self.assertTrue(slots.acquire(timeout=0))
+        self.assertTrue(slots.acquire(timeout=0))
+        slots.resize(1)
+        self.assertFalse(slots.acquire(timeout=0))
+        slots.release()
+        self.assertFalse(slots.acquire(timeout=0))
+        slots.release()
+        self.assertTrue(slots.acquire(timeout=0))
+        self.assertFalse(slots.acquire(timeout=0))
+        slots.resize(2)
+        self.assertTrue(slots.acquire(timeout=0))
+        slots.release()
+        slots.release()
+
+
 class MultiChannelTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
