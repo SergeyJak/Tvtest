@@ -104,7 +104,7 @@ class Tuning:
     def diagnostics(self, usage, now):
         mux = self.mux
         sources = {}
-        for slot in (1, 2, 3, 4):
+        for slot in (1, 2, 3, 4, 5):
             state = mux.source_health.get(slot)
             if state is None:
                 sources[slot] = self.unavailable.get(slot, {"state": "WORKER_STOPPED"})
@@ -180,10 +180,10 @@ class ProfileRegistry:
         self.routes = {}
         self.failovers = {}  # (home cabin, channel ID) => isolated virtual HLS timeline
         self.tunings: dict[int, Tuning] = {}
-        self.history = {slot: {} for slot in (1, 2, 3, 4)}
+        self.history = {slot: {} for slot in (1, 2, 3, 4, 5)}
         self.next_sequences = {}  # Resume numbering after the video cache expires.
         self.checkpoints = {slot: ManifestCheckpoint.load(self._checkpoint_path(slot))
-                            for slot in (1, 2, 3, 4)}
+                            for slot in (1, 2, 3, 4, 5)}
         self.closed = False
         self.legacy_detached = False
         self._reload()
@@ -214,7 +214,10 @@ class ProfileRegistry:
             live_slots = set()
             for row in rows:
                 slot, token = row["slot"], row["token"]
+                limit = row.get("max_streams", 2 if self.uniform_capacity else (
+                    self.options["max_streams"] if slot == 1 else 1))
                 if slot == 1 and not row["source_url"]:
+                    self.legacy_manager.set_max_streams(limit)
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -236,13 +239,13 @@ class ProfileRegistry:
                     # channel IDs. New workers use the updated catalog.
                     with manager.lock:
                         manager.set_channels(channels)
+                        manager.set_max_streams(limit)
                 else:
                     opts = dict(self.options)
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = 2 if self.uniform_capacity else (
-                        self.options["max_streams"] if slot == 1 else 1)
+                    opts["max_streams"] = limit
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
@@ -528,7 +531,7 @@ class ProfileRegistry:
                             -(age if age is not None else float("inf")),
                             health["contiguous_tail_seconds"] or 0, -occupied, -slot)
                 else:
-                    rank = (1, 0, 0, 0, 0, -occupied, -((slot - home) % 4))
+                    rank = (1, 0, 0, 0, 0, -occupied, -((slot - home) % 5))
                 candidates[slot] = (rank, manager, matching, worker, health)
 
         chosen = None
@@ -616,7 +619,7 @@ class ProfileRegistry:
                 continue
             # Cabinet 4 is deliberately isolated during the playback trial.
             # Never use its subscription as a mirror for the existing TVs.
-            if home == 4 or slot == 4:
+            if home in (4, 5) or slot in (4, 5):
                 unavailable[slot] = {"state": "ISOLATED_CABINET"}
                 continue
             manager = route[0]
@@ -746,7 +749,7 @@ class ProfileRegistry:
             self._prune_failovers(now)
             enabled = not (self.store.directory / "multicdn.disabled").exists()
             viewers = {}
-            load = {slot: 0 for slot in (1, 2, 3, 4)}
+            load = {slot: 0 for slot in (1, 2, 3, 4, 5)}
             for home, tuning in self.tunings.items():
                 mux = tuning.mux
                 if enabled and mux.history and mux.source_slot is not None:
