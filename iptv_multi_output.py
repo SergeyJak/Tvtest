@@ -80,7 +80,10 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             live_slots = set()
             for row in rows:
                 slot, token = row["slot"], row["token"]
+                limit = row.get("max_streams", 2 if self.uniform_capacity else (
+                    self.options["max_streams"] if slot == 1 else 1))
                 if slot == 1 and not row["source_url"]:
+                    self.legacy_manager.set_max_streams(limit)
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -102,13 +105,13 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     # channel IDs. New workers use the updated catalog.
                     with manager.lock:
                         manager.set_channels(channels)
+                        manager.set_max_streams(limit)
                 else:
                     opts = dict(self.options)
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = 2 if self.uniform_capacity else (
-                        self.options["max_streams"] if slot == 1 else 1)
+                    opts["max_streams"] = limit
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
@@ -301,7 +304,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 continue
             # Cabinet 4 is deliberately isolated during the playback trial.
             # Never use its subscription as a mirror for the existing TVs.
-            if home == 4 or slot == 4:
+            if home in (4, 5) or slot in (4, 5):
                 unavailable[slot] = {"state": "ISOLATED_CABINET"}
                 continue
             manager = route[0]
@@ -407,7 +410,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             self._prune_failovers(now)
             enabled = not (self.store.directory / "multicdn.disabled").exists()
             viewers = {}
-            load = {slot: 0 for slot in (1, 2, 3, 4)}
+            load = {slot: 0 for slot in (1, 2, 3, 4, 5)}
             for tuning in self.tunings.values():
                 mux = tuning.mux
                 home = mux.home_slot
