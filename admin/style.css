@@ -269,3 +269,6 @@ td{padding:13px 23px;border-top:1px solid #233044;color:#95a7bd;font-size:12px}t
 .viewer-rename{align-self:flex-end;background:transparent;border:1px solid #29384b;border-radius:7px;padding:6px 10px;color:var(--muted);font:inherit;font-size:11px;cursor:pointer}
 .viewer-rename:hover,.viewer-rename:focus-visible{color:var(--accent);border-color:var(--accent)}
 #viewer-summary{margin-top:8px}
+
+.profile-field select{width:100%;min-height:42px;padding:10px 12px;border:1px solid #35465b;border-radius:8px;background:#111b29;color:#e5edf7;font:inherit}
+.profile-field .profile-limit-note{font-size:12px;color:#a8b6c8;margin:6px 0 0;line-height:1.45}
