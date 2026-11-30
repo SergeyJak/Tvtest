@@ -307,14 +307,14 @@
   function renderCdnMonitor(data) {
     const rows = Array.isArray(data.multi_cdn) ? data.multi_cdn : [];
     const available = rows.find(isLiveCdn);
-    if (![1, 2, 3, 4].includes(state.cdnHome)) {
+    if (![1, 2, 3, 4, 5].includes(state.cdnHome)) {
       state.cdnHome = available ? Number(available.home_cabinet) : 1;
     }
     const namesForSelector = new Map((data.cabins || []).map(cabin =>
       [Number(cabin.slot), cabin.name || "Кабинет " + cabin.slot]));
     const switcher = $("cdn-cabin-switch");
     switcher.replaceChildren();
-    [1, 2, 3, 4].forEach(slot => {
+    [1, 2, 3, 4, 5].forEach(slot => {
       const button = element("button", "cdn-cabin-button" +
         (state.cdnHome === slot ? " active" : ""),
         namesForSelector.get(slot) || "Кабинет " + slot);
@@ -386,7 +386,7 @@
     text("cdn-monitor-switches", active ? n(active.switches || 0) : "—");
     const sourceContainer = $("cdn-monitor-sources");
     sourceContainer.replaceChildren();
-    [1, 2, 3, 4].forEach(slot => {
+    [1, 2, 3, 4, 5].forEach(slot => {
       const source = sourceItems.find(item => Number(item.cabinet) === slot);
       const selected = streamLive && Number(active?.selected_cabinet) === slot;
       const card = element("div", "cdn-monitor-source" + (selected ? " selected" : ""));
@@ -431,7 +431,11 @@
       const details = element("div", "cdn-source-facts");
       [
         ["Телевизоров на CDN", streamLive && active?.source_viewer_load
-          ? n(active.source_viewer_load[String(slot)] || 0) + " / 2" : "—"],
+          ? n(active.source_viewer_load[String(slot)] || 0) : "—"],
+        ["Входящих потоков", (() => {
+          const cabin = (data.cabins || []).find(c => Number(c.slot) === slot);
+          return cabin ? n(cabin.active_streams) + " / " + n(cabin.max_streams) : "—";
+        })()],
         ["Видео в кэше", streamLive && video != null ? duration(video) : "—"],
         ["Новый сегмент", streamLive && source?.age_seconds != null
           ? duration(source.age_seconds) + " назад" : "—"],
@@ -725,6 +729,27 @@
                    profile.configured ? "Оставь пустым, чтобы сохранить текущий источник" : "https://provider.example/playlist.m3u", false, "url");
       profileField(form, "profile-" + slot + "-epg-source", "Отдельный EPG URL (необязательно)", "",
                    "Если в M3U нет XMLTV или хочешь указать другой", false, "url");
+      const limitField = element("div", "profile-field");
+      const limitId = "profile-" + slot + "-limit";
+      const limitLabel = element("label", "", "Максимум входящих потоков CDN");
+      limitLabel.htmlFor = limitId;
+      const limitSelect = element("select", "");
+      limitSelect.id = limitId;
+      if (profile.max_streams == null) {
+        const inherited = element("option", "", "Текущий лимит" +
+          (profile.inherited_max_streams != null ? " (" + profile.inherited_max_streams + ")" : ""));
+        inherited.value = "";
+        limitSelect.append(inherited);
+      }
+      [1, 2].forEach(value => {
+        const option = element("option", "", value + (value === 1 ? " поток" : " потока"));
+        option.value = String(value);
+        limitSelect.append(option);
+      });
+      limitSelect.value = profile.max_streams == null ? "" : String(profile.max_streams);
+      limitField.append(limitLabel, limitSelect,
+        element("p", "profile-limit-note", "Общий лимит основного и резервного входящих потоков этого CDN. При снижении уже работающие потоки не прерываются, новые ждут освобождения места."));
+      form.append(limitField);
       const save = element("button", "primary-btn profile-save-btn", "Сохранить кабинет ↗");
       save.type = "submit";
       form.append(save);
@@ -779,6 +804,8 @@
     const source = $("profile-" + slot + "-source").value.trim();
     const epg = $("profile-" + slot + "-epg-source").value.trim();
     const body = {name};
+    const limit = $("profile-" + slot + "-limit").value;
+    if (limit) body.max_streams = Number(limit);
     if (source) body.m3u_url = source;
     if (epg) body.epg_url = epg;
     button.disabled = true;
