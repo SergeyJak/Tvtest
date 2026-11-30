@@ -271,11 +271,11 @@ class AdminState:
         # Number of active TV cabins currently routed through each source.
         # This exposes distribution to the authenticated administrator,
         # not through any family's public TV playlist token.
-        viewer_load = {str(slot): 0 for slot in (1, 2, 3, 4)}
+        viewer_load = {str(slot): 0 for slot in (1, 2, 3, 4, 5)}
         for report in multi_cdn:
             slot = report.get("selected_cabinet")
             age = report.get("seconds_since_last_probe")
-            if (report.get("tuned", True) and slot in (1, 2, 3, 4)
+            if (report.get("tuned", True) and slot in (1, 2, 3, 4, 5)
                     and isinstance(age, (int, float)) and 0 <= age < 35):
                 viewer_load[str(slot)] += 1
         for report in multi_cdn:
@@ -450,12 +450,15 @@ class AdminState:
     def update_profile(self, slot: int, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ProfileError("Некорректные данные")
-        if set(payload) - {"name", "m3u_url", "epg_url"}:
+        if set(payload) - {"name", "m3u_url", "epg_url", "max_streams"}:
             raise ProfileError("Неизвестные параметры")
         name = payload.get("name")
         playlist = payload.get("m3u_url")
         epg = payload.get("epg_url")
-        row, changed = self.profiles.update(slot, name, playlist, epg)
+        limit = payload.get("max_streams")
+        if "max_streams" in payload and (type(limit) is not int or limit not in (1, 2)):
+            raise ProfileError("Допустимый лимит: 1 или 2 потока")
+        row, changed = self.profiles.update(slot, name, playlist, epg, max_streams=limit)
         if changed:
             from iptv_profile_jobs import start_generation
             start_generation(self.profiles, slot)
@@ -603,7 +606,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
                             "/admin/api/channels", "/admin/api/tv-links", "/admin/api/history",
                             "/admin/api/stability", "/admin/api/stability/reset", "/admin/api/incidents", "/admin/api/incidents/export",
                             "/admin/api/incidents/clear", "/admin/api/profiles", "/admin/api/viewer-label") and not re.fullmatch(
-                                r"/admin/api/profiles/[1234]", path):
+                                r"/admin/api/profiles/[12345]", path):
                 return self.respond(404, b"Not found", "text/plain", head=head)
             if path in ("/admin/", "/admin/app.js", "/admin/style.css"):
                 if self.command not in ("GET", "HEAD"):
@@ -640,7 +643,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
             current = self.cookie()
             if not state.authenticated(current):
                 return self.respond(401, b'{"error":"unauthorized"}', head=head)
-            if re.fullmatch(r"/admin/api/profiles/[1234]", path) and self.command == "POST":
+            if re.fullmatch(r"/admin/api/profiles/[12345]", path) and self.command == "POST":
                 try:
                     size = int(self.headers.get("Content-Length", "0"))
                     if not 0 < size <= 4096:
@@ -760,7 +763,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Private TV administration and four profile management")
+    p = argparse.ArgumentParser(description="Private TV administration and five profile management")
     p.add_argument("--playlist", type=Path, default=Path("forgpt.m3u8"))
     p.add_argument("--epg-file", type=Path, default=Path("epg.xml.gz"))
     p.add_argument("--token-file", type=Path, default=Path(".iptv_gateway_token"))
