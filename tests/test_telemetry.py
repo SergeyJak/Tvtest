@@ -77,6 +77,18 @@ class TelemetryStorageTests(unittest.TestCase):
             stability = query_stability(self.path, 1, slot=slot)
             self.assertEqual({item["channel_id"] for item in stability["live"]}, {cid})
 
+    def test_fifth_cabinet_history_and_stability_do_not_leak_into_primary(self):
+        now = int(time.time())
+        for cid, source in (("channel", 1), ("p5:channel", 5)):
+            self.store.observe_segment(cid, "viewer", now - 10, piece="generation.1", source=source)
+            self.store.observe_segment(cid, "viewer", now, piece="generation.2", source=source)
+        self.store.flush()
+        for slot, cid in ((1, "channel"), (5, "p5:channel")):
+            history = query_viewing(self.path, 1, slot=slot)
+            self.assertEqual([item["channel_id"] for item in history["channels"]], [cid])
+            stability = query_stability(self.path, 1, slot=slot)
+            self.assertEqual({item["channel_id"] for item in stability["live"]}, {cid})
+
     def test_incidents_filter_and_no_secret_payloads(self):
         ts = int(time.time()) - 10
         self.store.incident("channel-a", "upstream_error", "MANIFEST_HTTP_404", timestamp=ts)

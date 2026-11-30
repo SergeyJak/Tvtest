@@ -92,8 +92,35 @@ def channels_from_text(text: str) -> list[Channel]:
     return _catalogue(result)
 
 
+class UpstreamSlots:
+    """Resizable admission gate. Existing permit holders drain normally."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.in_use = 0
+        self.condition = threading.Condition()
+
+    def acquire(self, timeout=None):
+        with self.condition:
+            if not self.condition.wait_for(lambda: self.in_use < self.limit, timeout):
+                return False
+            self.in_use += 1
+            return True
+
+    def release(self):
+        with self.condition:
+            if self.in_use <= 0:
+                raise ValueError("Upstream permit released twice")
+            self.in_use -= 1
+            self.condition.notify_all()
+
+    def resize(self, limit):
+        with self.condition:
+            self.limit = limit
+            self.condition.notify_all()
+
+
 class ActiveStream:
-    def __init__(self, channel: Channel, gateway: Gateway, slots: threading.BoundedSemaphore,
+    def __init__(self, channel: Channel, gateway: Gateway, slots: UpstreamSlots,
                  pinned: bool = False, standby: bool = False):
         self.channel = channel
         self.delivery_generation = str(time.monotonic_ns())
@@ -105,7 +132,7 @@ class ActiveStream:
         self.worker = threading.Thread(target=self._run, args=(slots,), daemon=True)
         self.worker.start()
 
-    def _run(self, slots: threading.BoundedSemaphore):
+    def _run(self, slots: UpstreamSlots):
         # A replaced worker may still be reading from the provider.
         while not self.gateway.stop.is_set():
             if slots.acquire(timeout=0.25):
@@ -140,7 +167,7 @@ class MultiGateway:
         self.poll = poll
         self.cache_mib = cache_mib
         self.max_streams = max_streams
-        self.upstream_slots = threading.BoundedSemaphore(max_streams)
+        self.upstream_slots = UpstreamSlots(max_streams)
         self.idle_seconds = idle_seconds
         self.startup_wait = startup_wait
         self.startup_reserve = min(startup_reserve, delay)
@@ -160,6 +187,14 @@ class MultiGateway:
         self.catalog_requests = 0
         self.legacy_manifest_requests = 0
         self.legacy_segment_requests = 0
+
+    def set_max_streams(self, limit):
+        # Do not destroy a worker or its cached HLS window to change capacity.
+        # If already over the new limit, no additional upstream can acquire
+        # a permit until existing downloads finish and workers drain.
+        with self.lock:
+            self.upstream_slots.resize(limit)
+            self.max_streams = limit
 
     def set_channels(self, channels: list[Channel]):
         self.channels = {c.id: c for c in channels}
@@ -220,6 +255,11 @@ class MultiGateway:
                     stream.standby = False  # Real viewers take precedence.
                 return stream
             self.sweep_locked()
+            # During a live limit reduction, replacing one worker cannot
+            # admit a new channel. Let existing viewers finish normally.
+            if len(self.active) > self.max_streams:
+                self.record_capacity_denial(denial, count=count_denial)
+                return None
             if len(self.active) >= self.max_streams and not standby:
                 # The cabinet owner can reclaim a standby even while a guest
                 # uses it. The guest mux keeps published segments and can
@@ -777,7 +817,7 @@ def main(argv=None):
                    help="Generated private XMLTV gzip file served at /TOKEN/epg.xml.gz")
     p.add_argument("--playlist-url-env", default=None)
     p.add_argument("--profiles-dir", type=Path, default=Path(".iptv_profiles"),
-                   help="Owner-only persisted four-TV-profile configuration")
+                   help="Owner-only persisted five-TV-profile configuration")
     args = p.parse_args(argv)
     if (args.profiles_dir / "two-streams-per-cabinet.enabled").exists():
         args.max_streams = 2
@@ -822,10 +862,15 @@ def main(argv=None):
         p.error("No channels found")
     if len({c.id for c in channels}) != len(channels):
         p.error("Channel ID collision")
+    from iptv_profiles import ProfileStore
+    from iptv_profile_gateway import create_profile_registry
+    store = ProfileStore(args.profiles_dir, args.playlist, args.epg_file, args.token_file)
+    primary_profile = store.get(1)
+    legacy_limit = primary_profile.get("max_streams", args.max_streams)
     telemetry = Telemetry(args.telemetry_db) if args.telemetry_db else None
     manager = MultiGateway(channels, args.playlist, private_url, args.delay,
                            args.timeout, args.poll, args.cache_mib,
-                           args.max_streams, args.idle_seconds,
+                           legacy_limit, args.idle_seconds,
                            args.startup_wait, args.switch_grace, args.startup_reserve,
                            telemetry=telemetry, require_startup_reserve=args.require_startup_reserve)
     try:
@@ -838,17 +883,18 @@ def main(argv=None):
         if len(found) != 1:
             p.error(f"Expected exactly one prewarm channel named {name!r}, got {len(found)}")
         prewarm.append(found[0].id)
-    if len(set(prewarm)) > args.max_streams:
-        p.error("More prewarm channels than max-streams")
+    prewarm = list(dict.fromkeys(prewarm))
+    if len(prewarm) > legacy_limit:
+        if "max_streams" not in primary_profile:
+            p.error("More prewarm channels than max-streams")
+        print(f"Cabinet 1 stream limit allows prewarming only the first {legacy_limit} channels.")
+        prewarm = prewarm[:legacy_limit]
     # Preserve old /TOKEN/index.m3u8 and /TOKEN/segment/NN.ts links
     # only when the operator explicitly selects a known legacy channel.
     if prewarm:
         manager.legacy_channel_id = prewarm[0]
-    for cid in dict.fromkeys(prewarm):
+    for cid in prewarm:
         manager.start(cid, pinned=True)
-    from iptv_profiles import ProfileStore
-    from iptv_profile_gateway import create_profile_registry
-    store = ProfileStore(args.profiles_dir, args.playlist, args.epg_file, args.token_file)
     profile_registry = create_profile_registry(
         store, manager, token, args.epg_file,
         dict(delay=args.delay, timeout=args.timeout, poll=args.poll,

@@ -273,7 +273,7 @@ class AdminTests(unittest.TestCase):
         self.assertEqual({row["selected_cabinet"] for row in data["multi_cdn"]},
                          {1, 2, 3})
         self.assertEqual(data["multi_cdn"][0]["source_viewer_load"],
-                         {"1": 1, "2": 1, "3": 1, "4": 0})
+                         {"1": 1, "2": 1, "3": 1, "4": 0, "5": 0})
         self.assertEqual(data["multi_cdn_diagnostics_by_cabin"]["2"]["home_cabinet"], 2)
         self.assertEqual(data["multi_cdn_diagnostics_by_cabin"]["3"]["cabins"][1]["name"],
                          "Вадим")
@@ -355,11 +355,13 @@ class AdminTests(unittest.TestCase):
         self.assertIn("/channels.m3u", data["m3u"])
         with self.request("/admin/api/profiles") as response:
             profiles = json.load(response)["profiles"]
-        self.assertEqual(len(profiles), 4)
+        self.assertEqual(len(profiles), 5)
         self.assertTrue(profiles[0]["configured"])
         self.assertFalse(profiles[1]["configured"])
         self.assertFalse(profiles[2]["configured"])
         self.assertFalse(profiles[3]["configured"])
+        self.assertFalse(profiles[4]["configured"])
+        self.assertEqual(profiles[4]["max_streams"], 1)
         self.assertEqual(profiles[0]["m3u"], data["m3u"])
         self.assertNotEqual(profiles[0]["m3u"], profiles[1]["m3u"])
 
@@ -558,8 +560,27 @@ class AdminTests(unittest.TestCase):
             self.assertNotIn("epg_url", row)
             self.assertNotIn("token", row)
         with self.assertRaises(urllib.error.HTTPError) as err:
-            self.request("/admin/api/profiles/5", data=payload, json_body=True)
+            self.request("/admin/api/profiles/6", data=payload, json_body=True)
         self.assertEqual(err.exception.code, 404)
+
+    def test_fifth_cabinet_limit_api_validates_and_does_not_regenerate_guide(self):
+        self.login().close()
+        previous = self.state.profiles.all()
+        with patch("iptv_profile_jobs.start_generation") as generate:
+            for value in (0, 3, True, "2", None, 1.5):
+                payload = json.dumps({"name": "Fifth", "max_streams": value}).encode()
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    self.request("/admin/api/profiles/5", data=payload, json_body=True)
+                self.assertEqual(err.exception.code, 400)
+            self.assertEqual(self.state.profiles.all(), previous)
+            payload = json.dumps({"name": "Fifth", "max_streams": 2}).encode()
+            with self.request("/admin/api/profiles/5", data=payload, json_body=True) as response:
+                rows = json.load(response)["profiles"]
+            self.assertEqual(rows[4]["max_streams"], 2)
+            self.assertEqual(self.state.profiles.all()[:4], previous[:4])
+            self.assertEqual(self.state.profiles.get(5)["token"], previous[4]["token"])
+            self.assertEqual(self.state.profiles.get(5)["revision"], previous[4]["revision"])
+            generate.assert_not_called()
 
     def test_admin_can_save_remote_m3u_and_receives_private_playback_link(self):
         playlist = ('#EXTM3U\n'

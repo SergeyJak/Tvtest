@@ -1,4 +1,4 @@
-"""Four private, independent TV profiles for a single administration panel.
+"""Five private, independent TV profiles for a single administration panel.
 
 Source URLs and playlist snapshots stay in owner-only VPS files. Public M3U/EPG
 URLs use individual random tokens; only authenticated admins may retrieve them.
@@ -26,10 +26,10 @@ from pathlib import Path
 from iptv_gateway import load_or_create_token, private_playlist_text
 from iptv_healthcheck import UA
 
-PROFILE_SLOTS = (1, 2, 3, 4)
+PROFILE_SLOTS = (1, 2, 3, 4, 5)
 PROFILE_COUNT = len(PROFILE_SLOTS)
 MAX_SOURCE_SIZE = 2 * 1024 * 1024
-DEFAULT_NAMES = ["Основной", "Профиль 2", "Профиль 3", "Профиль 4"]
+DEFAULT_NAMES = ["Основной", "Профиль 2", "Профиль 3", "Профиль 4", "Профиль 5"]
 EPG_PATTERN = re.compile(r"""(?:x-tvg-url|url-tvg)\s*=\s*(["'])(.*?)\1""", re.I)
 
 
@@ -175,7 +175,7 @@ class ProfileStore:
             {"slot": i, "name": DEFAULT_NAMES[i - 1],
              "token": old_token if i == 1 else secrets.token_urlsafe(24),
              "source_url": "", "epg_url": "", "revision": 0,
-             "updated_at": None}
+             "updated_at": None, **({"max_streams": 1} if i == 5 else {})}
             for i in range(1, PROFILE_COUNT + 1)
         ]}
 
@@ -190,22 +190,28 @@ class ProfileStore:
             self.monitor_token = data["monitor_token"]
             if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", self.monitor_token):
                 raise ProfileError("Некорректный ключ мониторинга")
-            if len(data["profiles"]) == 3:
-                # Keep the original rows, provider settings, revisions and tokens
-                # byte-for-byte in a private backup. Serialize startup migration
-                # so gateway/admin/timer cannot create different fourth tokens.
-                backup = self.directory / "profiles.pre-cabinet-4.json"
+            while len(data["profiles"]) < PROFILE_COUNT:
+                # Preserve all existing rows and tokens, with a private backup
+                # at each migration boundary. New slot 5 starts at one stream.
+                slot = len(data["profiles"]) + 1
+                backup = self.directory / f"profiles.pre-cabinet-{slot}.json"
                 if not backup.exists():
-                    atomic_private_write(backup, self.path.read_bytes())
+                    original = (self.path.read_bytes() if slot == 4 or
+                                len(self._read(allow_legacy=True)["profiles"]) == slot - 1
+                                else json.dumps(data, ensure_ascii=False))
+                    atomic_private_write(backup, original)
                 used = {row["token"] for row in data["profiles"]}
                 token = secrets.token_urlsafe(24)
                 while token in used:
                     token = secrets.token_urlsafe(24)
-                data["profiles"].append({
-                    "slot": 4, "name": DEFAULT_NAMES[3], "token": token,
+                row = {
+                    "slot": slot, "name": DEFAULT_NAMES[slot - 1], "token": token,
                     "source_url": "", "epg_url": "", "revision": 0,
                     "updated_at": None,
-                })
+                }
+                if slot == 5:
+                    row["max_streams"] = 1
+                data["profiles"].append(row)
                 changed = True
             if changed:
                 atomic_private_write(self.path, json.dumps(data, ensure_ascii=False))
@@ -216,8 +222,11 @@ class ProfileStore:
         data = json.loads(self.path.read_text(encoding="utf-8"))
         rows = data.get("profiles", [])
         slots = [row.get("slot") for row in rows]
-        if slots != list(PROFILE_SLOTS) and not (allow_legacy and slots == [1, 2, 3]):
+        if slots != list(PROFILE_SLOTS) and not (allow_legacy and slots in ([1, 2, 3], [1, 2, 3, 4])):
             raise ProfileError("Некорректный файл профилей")
+        if any("max_streams" in row and (type(row["max_streams"]) is not int
+               or row["max_streams"] not in (1, 2)) for row in rows):
+            raise ProfileError("Некорректный лимит потоков")
         return data
 
     def all(self) -> list[dict]:
@@ -278,15 +287,20 @@ class ProfileStore:
                 "m3u": base + "/channels.m3u" if configured else None,
                 "epg": base + "/epg.xml.gz" if configured and has_epg_source else None,
                 "legacy": slot == 1 and not row["source_url"],
+                "max_streams": row.get("max_streams"),
+                "inherited_max_streams": (2 if (self.directory / "two-streams-per-cabinet.enabled").exists()
+                                          else None if slot == 1 else 1),
             })
         return result
 
     def update(self, slot: int, name: str, playlist_url: str | None = None,
-               epg_url: str | None = None) -> tuple[dict, bool]:
+               epg_url: str | None = None, *, max_streams: int | None = None) -> tuple[dict, bool]:
         if slot not in PROFILE_SLOTS:
             raise ProfileError("Профиль не найден")
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 50:
             raise ProfileError("Имя должно содержать от 1 до 50 символов")
+        if max_streams is not None and (type(max_streams) is not int or max_streams not in (1, 2)):
+            raise ProfileError("Допустимый лимит: 1 или 2 потока")
         name = name.strip()
         if any(ord(char) < 32 for char in name):
             raise ProfileError("Некорректные символы в названии")
@@ -316,6 +330,8 @@ class ProfileStore:
             row = data["profiles"][slot - 1]
             changed = new_source is not None or new_epg is not None
             row["name"] = name
+            if max_streams is not None:
+                row["max_streams"] = max_streams
             if new_source is not None:
                 atomic_private_write(self.snapshot_path(slot), playlist)
                 row["source_url"] = new_source
