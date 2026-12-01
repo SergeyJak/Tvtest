@@ -228,11 +228,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                         if not shared:
                             superseded = old_worker
                             protected.discard(old_worker)
-            worker = manager.start(cid, denial=denial, superseded=superseded,
-                                   protected=protected, count_denial=False)
-            if worker is None and not dedicated:
-                manager.record_capacity_denial(None)
-                return None, []
+            worker = self.start_home(manager, cid, denial=denial, superseded=superseded,
+                                     protected=protected, count_denial=False)
             # A new selection can bypass a busy home source with an already
             # playable reserve. Keep the existing tuning if there is none.
             require_ready = worker is None and (tuning is None or retuning or not tuning.mux.history)
