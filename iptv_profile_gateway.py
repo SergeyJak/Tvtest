@@ -262,7 +262,8 @@ class ProfileRegistry:
             limit = row.get("max_streams", default)
             key = self._subscription_key(row)
             groups.setdefault(key, []).append((row, limit))
-            capacities[slot] = (max(default, limit), key)
+            capacities[slot] = (limit if "max_streams" in row and key[0] != "group"
+                                else max(default, limit), key)
         for key, members in groups.items():
             configured = [(row, limit) for row, limit in members if self.store.configured(row)] or members
             # Identical playlist URLs represent per-cabinet allocations.
@@ -315,6 +316,7 @@ class ProfileRegistry:
                 worker_limit, slots, sessions = self._capacity(row)
                 if slot == 1 and not row["source_url"]:
                     self.legacy_manager.max_streams = worker_limit
+                    self.legacy_manager.owner_reserved = "max_streams" in row and slot not in self.shared_subscriptions
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -356,6 +358,8 @@ class ProfileRegistry:
                     if cached:
                         cached[1].close()
                     self._end_tuning(slot)
+                with manager.lock:
+                    manager.owner_reserved = "max_streams" in row and slot not in self.shared_subscriptions
                 guide = self.store.guide_path(row)
                 if not self.store.guide_source(row):
                     guide = None
@@ -407,7 +411,18 @@ class ProfileRegistry:
             # A selected guest stream is real playback even if its worker
             # still has the standby flag. Protect it for every owner entry
             # point, including multi-output and native manifest requests.
-            protected = set(protected) | self._selected_guest_workers(manager.profile_slot)
+            guests = self._selected_guest_workers(manager.profile_slot)
+            protected = set(protected) | guests
+            if manager.owner_reserved:
+                # A guest may use an otherwise idle allocation, but must
+                # yield it to its owner. Do not evict another owner's worker.
+                with manager.lock:
+                    protected.difference_update(item for item in guests
+                                                if item is not None and
+                                                (item.standby or item is superseded))
+                    if manager.max_streams == 1 and superseded is None:
+                        superseded = next((item for item in manager.active.values()
+                                           if not item.pinned and item not in protected), None)
             worker = manager.start(cid, denial=denial, superseded=superseded,
                                    protected=protected, count_denial=False)
             if worker is not None:
@@ -555,7 +570,9 @@ class ProfileRegistry:
                     return None, []
                 # IP and User-Agent can distinguish some legacy viewers, but
                 # matching signatures do not prove the same device.
-                if retuning and isinstance(player, str) and player in tuning.players and home in tuning.sources:
+                if (retuning and player in tuning.players and home in tuning.sources
+                        and (isinstance(player, str) or
+                             (manager.owner_reserved and manager.max_streams == 1))):
                     superseded = tuning.sources[home][1]
                 protected = self._selected_guest_workers(home)
             worker = self.start_home(manager, cid, denial=denial, superseded=superseded,
@@ -581,6 +598,11 @@ class ProfileRegistry:
                     mux.switches = history.switches
                     mux.switch_events = history.events.copy()
             if require_ready:
+                if manager.owner_reserved:
+                    # Capacity contention is not a CDN failure. Never route a
+                    # new selection away from its explicitly allocated source.
+                    manager.record_capacity_denial(denial)
+                    return None, []
                 reserves, unavailable = self._reserves(home, manager, wanted, ready_only=True)
                 if not self._start_on_reserve(mux, reserves, now):
                     manager.record_capacity_denial(None)
@@ -794,6 +816,29 @@ class ProfileRegistry:
                     unavailable[slot] = {"state": "STREAM_LIMIT", **(capacity or {})}
         return sources, unavailable
 
+    def _playback_candidates(self, tuning, now):
+        candidates = tuning.candidates()
+        if not tuning.manager.owner_reserved or tuning.mux.source_slot is not None:
+            return candidates
+        home = tuning.sources.get(tuning.mux.home_slot)
+        if home is None:
+            return []
+        worker = home[1]
+        started = worker.upstream_started_at
+        if started is None:
+            # A permit is being handed over; no provider failure has occurred.
+            return [(tuning.mux.home_slot, worker)]
+        status = json.loads(worker.gateway.status())
+        failed = (status.get("manifest_failure_streak", 0) > 0
+                  or status.get("segment_failure_streak", 0) > 0
+                  or status.get("upstream_stalled"))
+        # Prefer a healthy home even if an alternate has warmed first. A
+        # source that has actually tried but not delivered within its startup
+        # budget may fail over; local permit wait time does not count.
+        if not failed and now - started < tuning.manager.startup_wait:
+            return [(tuning.mux.home_slot, worker)]
+        return candidates
+
     def publish_failover(self, mux: FailoverMux, token: str, *, request=None, player=None) -> bytes | None:
         """Serialize CDN placement decisions across users for stable capacity.
 
@@ -808,7 +853,7 @@ class ProfileRegistry:
                 return None  # An earlier manifest request finished warming after a retune.
             current.note_player(player, now)
             usage = self._guest_usage(mux.home_slot, now)
-            playlist = mux.playlist(token, current.candidates(), now=now, usage=usage)
+            playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
             if playlist:
                 current.checkpoint.reserve(self._checkpoint_path(mux.home_slot), mux.next_sequence)
             if playlist and mux.source_slot != mux.home_slot:

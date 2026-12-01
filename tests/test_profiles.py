@@ -767,6 +767,59 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(manager.stream_limit_denials, 0)
         self.assertEqual(manager.warmup_timeouts, 0)
 
+    def test_allocated_anonymous_retune_waits_for_own_permit_without_503(self):
+        for multi in (False, True):
+            with self.subTest(multi=multi):
+                if multi:
+                    (self.store.directory / "multi-output-1.enabled").touch()
+                with patch("iptv_profiles.download_playlist", return_value=PLAYLIST):
+                    main, _ = self.store.update(1, "Main", "https://provider.example/allocated", max_streams=1)
+                    other, _ = self.store.update(4, "Sergey", "https://provider.example/allocated", max_streams=1)
+                self.reopen_gateway()
+                manager = self.registry.resolve(main["token"])[0]
+                neighbor = self.registry.resolve(other["token"])[0]
+                manager.startup_wait = 0.3
+                first, second = manager.order
+                blocked = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+
+                def run(gateway):
+                    if not blocked.is_set():
+                        blocked.set()
+                        release.wait(3)
+                    else:
+                        gateway.stop.wait(3)
+
+                with patch("iptv_multi.Gateway.run", run):
+                    old = manager.start(first)
+                    self.assertTrue(blocked.wait(1))
+                    self.fill_cache(old, "old")
+                    self.fill_cache(neighbor.start(first), "neighbor")
+                    url = lambda row, cid: f"{self.base}/{row['token']}/channel/{cid}/index.m3u8"
+                    self.assertEqual(self.fetch_tv_url(url(main, first))[0], 200)
+                    self.assertEqual(self.fetch_tv_url(url(other, first))[0], 200)
+                    neighbor_worker = neighbor.active[first]
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        pending = pool.submit(self.fetch_tv_url, url(main, second))
+                        try:
+                            new = self.wait_for_pending_manifest(manager, second, pending)
+                            time.sleep(0.45)
+                            self.assertFalse(pending.done())
+                            self.assertFalse(new.finished.is_set())
+                            self.assertIsNone(new.upstream_started_at)
+                            self.assertEqual(manager.session_slots.in_use, 2)
+                            self.assertEqual(self.fetch_tv_url(url(other, first))[0], 200)
+                        finally:
+                            release.set()
+                        self.assertTrue(old.finished.wait(1))
+                        self.fill_cache(new, "new")
+                        self.assertEqual(pending.result(timeout=2)[0], 200)
+                    self.assertIs(neighbor.active[first], neighbor_worker)
+                    self.assertFalse(neighbor_worker.gateway.stop.is_set())
+                    self.assertEqual(manager.stream_limit_denials, 0)
+                    self.assertEqual(manager.warmup_timeouts, 0)
+
     def test_pending_manifest_of_another_player_keeps_its_slot(self):
         token = self.configure_backup(2)
         manager = self.registry.resolve(token)[0]
@@ -1582,7 +1635,7 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(managers[1].session_slots.in_use, 1)
         self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
 
-    def check_selected_standby_is_not_evicted_by_owner(self, multi):
+    def check_allocated_owner_can_reclaim_selected_standby(self, multi):
         from iptv_profiles import atomic_private_write
         atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
         tokens, managers = self.single_reserve_setup(multi)
@@ -1599,20 +1652,20 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(mux.source_slot, 2)
         self.assertIs(mux.source_stream, reserve)
         self.assertTrue(reserve.standby)
-        # A new home request must not evict an already selected guest.
-        self.assertIsNone(self.registry.start_home(managers[2], first))
-        self.assertIs(managers[2].active[second], reserve)
-        self.assertFalse(reserve.gateway.stop.is_set())
+        # An explicitly allocated slot belongs to its owner. Old guest
+        # segments are retained by its virtual timeline, not the provider worker.
+        owner = self.registry.start_home(managers[2], first)
+        self.assertIsNotNone(owner)
+        self.assertIs(managers[2].active[first], owner)
+        self.assertTrue(reserve.gateway.stop.is_set())
         self.assertEqual(managers[2].session_slots.in_use, 1)
-        self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
-        self.assertIs(mux.source_stream, reserve)
         self.assertFalse(busy.gateway.stop.is_set())
 
-    def test_selected_standby_is_not_evicted_default(self):
-        self.check_selected_standby_is_not_evicted_by_owner(False)
+    def test_allocated_owner_can_reclaim_selected_standby_default(self):
+        self.check_allocated_owner_can_reclaim_selected_standby(False)
 
-    def test_selected_standby_is_not_evicted_multi_output(self):
-        self.check_selected_standby_is_not_evicted_by_owner(True)
+    def test_allocated_owner_can_reclaim_selected_standby_multi_output(self):
+        self.check_allocated_owner_can_reclaim_selected_standby(True)
 
     def test_busy_primary_uses_ready_independent_reserve_default(self):
         self.check_busy_primary_uses_ready_independent_reserve(False)

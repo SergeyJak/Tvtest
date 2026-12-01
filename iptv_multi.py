@@ -156,6 +156,8 @@ class ActiveStream:
         self.accessed = time.monotonic()
         self.pending_requests = 0
         self.finished = threading.Event()
+        self.wait_for = wait_for
+        self.upstream_started_at = None
         self.owns_session = session_slots is not None
 
         def run():
@@ -163,6 +165,7 @@ class ActiveStream:
                 if wait_for is not None:
                     wait_for.wait()
                 if not gateway.stop.is_set():
+                    self.upstream_started_at = time.monotonic()
                     gateway.run()
             finally:
                 if session_slots is not None:
@@ -190,6 +193,9 @@ class MultiGateway:
         self.telemetry = telemetry
         self.profile_slot = profile_slot
         self.prefer_owner_tuning = prefer_owner_tuning
+        # Explicitly allocated cabinet capacity is owned by the cabinet.
+        # The registry enables this only outside shared-ceiling alias groups.
+        self.owner_reserved = False
         self.set_channels(channels)
         self.path = playlist_path
         self.private_url = private_url
@@ -300,6 +306,10 @@ class MultiGateway:
                         old, old_manager = candidate, donor
                 if old is None and full and len(self.active) < self.max_streams:
                     old = next((item for item in self.draining_reserves if item.owns_session), None)
+                if (old is None and full and not standby and superseded is not None
+                        and superseded not in protected and not superseded.pinned
+                        and self.active.get(superseded.channel.id) is superseded):
+                    old = superseded
                 if old is None and full and not standby:
                     idle = [item for item in self.active.values()
                             if item.standby and not item.pinned and not item.pending_requests
@@ -362,6 +372,9 @@ class MultiGateway:
         now = time.monotonic()
         for cid, stream in list(self.active.items()):
             if not stream.pinned and stream.pending_requests == 0 and now - stream.accessed >= self.idle_seconds:
+                # An expired worker can still have a provider request in flight.
+                # Retain its permit for an atomic handoff to its own cabinet.
+                self.draining_reserves.add(stream)
                 stream.close()
                 del self.active[cid]
 
@@ -714,8 +727,18 @@ def make_multi_handler(manager: MultiGateway, token: str,
                     if tuning is None:
                         raw = playlist()
                     waited = False
-                    deadline = time.monotonic() + request_manager.startup_wait
+                    requested_at = time.monotonic()
+                    deadline = requested_at + request_manager.startup_wait
+                    handoff = (stream is not None and stream.wait_for is not None
+                               and stream.upstream_started_at is None)
+                    if handoff:
+                        # Draining an old request is not warming a new channel.
+                        # Bound a stuck transport separately from the new source.
+                        deadline += max(request_manager.timeout * 2, 1.0)
                     while raw is None and not request_manager.stop.is_set():
+                        if handoff and stream.upstream_started_at is not None:
+                            deadline = max(requested_at, stream.upstream_started_at) + request_manager.startup_wait
+                            handoff = False
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
@@ -724,7 +747,7 @@ def make_multi_handler(manager: MultiGateway, token: str,
                             break
                         raw = playlist()
                     replaced, context = (profile_registry.finish_manifest(tuning, timed_out=raw is None)
-                                         if tuning is not None else (False, {}))
+                                         if tuning is not None else (cancelled.is_set(), {}))
                     with request_manager.lock:
                         if waited and not replaced:
                             if raw is not None:
