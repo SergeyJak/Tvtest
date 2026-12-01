@@ -130,6 +130,12 @@ class UpstreamSlots:
             self.in_use -= 1
             self.condition.notify_all()
 
+    def snapshot(self):
+        with self.condition:
+            return {"upstream_request_limit": self.limit,
+                    "upstream_requests_active": self.in_use,
+                    "upstream_requests_waiting": len(self.waiters)}
+
     def resize(self, limit):
         with self.condition:
             self.limit = limit
@@ -375,7 +381,8 @@ class MultiGateway:
                 "channels": len(self.channels),
                 "active_streams": len(summaries),
                 "max_streams": self.max_streams,
-                "upstream_request_limit": self.upstream_slots.limit,
+                **(self.upstream_slots.snapshot() if include_standby else
+                   {"upstream_request_limit": self.upstream_slots.limit}),
                 "delay_seconds": self.delay,
                 "startup_wait_seconds": self.startup_wait,
                 "warmup_successes": self.warmup_successes,

@@ -299,6 +299,11 @@ class Gateway:
         finally:
             slots.release()
 
+    def _read_segment(self, url):
+        start = time.monotonic()
+        data = fetch_segment(url, self.timeout, self.max_segment)
+        return data, time.monotonic() - start
+
     def cycle(self):
         # 404/502 bursts used to poll a broken provider manifest every 2 sec.
         # Bound retries while still checking regularly for a recovered feed.
@@ -353,9 +358,8 @@ class Gateway:
                     present = segment.sequence in self.cache
                 if present:
                     continue
-                start = time.monotonic()
                 try:
-                    data = self._upstream(fetch_segment, segment.url, self.timeout, self.max_segment)
+                    data, duration = self._upstream(self._read_segment, segment.url)
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.IncompleteRead) as exc:
                     self.record_upstream_failure('SEGMENT', exc, segment.sequence)
                     with self.lock:
@@ -376,10 +380,8 @@ class Gateway:
                         from_live_edge = True
                     continue
                 consecutive_misses = 0
-                duration = time.monotonic() - start
                 with self.lock:
                     self.segment_failure_streak = 0
-                with self.lock:
                     is_slow = duration >= segment.duration
                     if is_slow:
                         self.slow_segments += 1

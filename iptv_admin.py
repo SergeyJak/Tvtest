@@ -224,6 +224,8 @@ class AdminState:
             return None
         def total(field):
             return sum(int(value.get(field) or 0) for _, value in statuses)
+        request_fields = ("upstream_requests_active", "upstream_requests_waiting",
+                          "upstream_request_limit")
         streams = []
         cabins = []
         multi_cdn = []
@@ -258,7 +260,7 @@ class AdminState:
                 "telemetry_enabled": bool(data.get("telemetry_enabled")),
                 "active_streams": len(data.get("streams") or []),
                 "max_streams": data.get("max_streams", 0),
-                "upstream_request_limit": data.get("upstream_request_limit"),
+                **{field: data.get(field) for field in request_fields},
             })
             for stream in data.get("streams") or []:
                 # Gateways are trusted, but expose only labels and known metrics.
@@ -285,7 +287,8 @@ class AdminState:
             "channels": total("channels"),
             "active_streams": len(streams),
             "max_streams": total("max_streams"),
-            "upstream_request_limit": total("upstream_request_limit"),
+            **{field: total(field) if all(data.get(field) is not None for _, data in statuses)
+               else None for field in request_fields},
             "delay_seconds": statuses[0][1].get("delay_seconds"),
             "stream_limit_denials": total("stream_limit_denials"),
             "warmup_timeouts": total("warmup_timeouts"),
@@ -412,6 +415,8 @@ class AdminState:
             "channels": len(channels),
             "active_streams": len(active),
             "max_streams": status.get("max_streams") if status else None,
+            **{field: status.get(field) if status else None for field in
+               ("upstream_request_limit", "upstream_requests_active", "upstream_requests_waiting")},
             "delay_seconds": status.get("delay_seconds") if status else None,
             "stream_limit_denials": status.get("stream_limit_denials") if status else None,
             "warmup_timeouts": status.get("warmup_timeouts") if status else None,

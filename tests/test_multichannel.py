@@ -18,6 +18,26 @@ import iptv_multi as multi
 
 
 class UpstreamSlotsTests(unittest.TestCase):
+    def test_segment_slow_excludes_slot_wait_but_counts_transfer(self):
+        clock = [0.0]
+        slots = Mock()
+        def acquire(**kwargs):
+            clock[0] += 5
+            return True
+
+        slots.acquire.side_effect = acquire
+        gateway = multi.Gateway("https://example.test/live", upstream_slots=slots)
+        manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts"
+        def segment(url, *args):
+            clock[0] += 2 if url.endswith("/b.ts") else 0.1
+            return b"video"
+
+        with patch("iptv_gateway.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("iptv_gateway.media_manifest", return_value=(manifest, gateway._url)), \
+             patch("iptv_gateway.fetch_segment", side_effect=segment):
+            gateway.cycle()
+        self.assertEqual(gateway.slow_segments, 1)
+
     def test_resize_drains_existing_permits_before_admitting_new_workers(self):
         from iptv_multi import UpstreamSlots
         slots = UpstreamSlots(2)
@@ -566,6 +586,9 @@ class MultiChannelStartupTests(unittest.TestCase):
                 second = manager.start(channels[1].id)
                 self.assertIsNotNone(second)
                 self.assertFalse(replacement.wait(0.2), "upstream requests overlapped")
+                status = json.loads(manager.status(include_standby=True))
+                self.assertEqual(status["upstream_requests_active"], 1)
+                self.assertEqual(status["upstream_requests_waiting"], 1)
                 release.set()
                 self.assertTrue(replacement.wait(2))
                 self.assertFalse(first.gateway.stop.is_set())

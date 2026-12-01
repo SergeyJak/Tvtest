@@ -12,6 +12,10 @@
     if (node) node.textContent = value === null || value === undefined ? "—" : String(value);
   }
   function n(value) { return value === null || value === undefined ? "—" : fmt.format(value); }
+  function requestLoad(source) {
+    if (source?.upstream_requests_active == null || source.upstream_request_limit == null) return "—";
+    return n(source.upstream_requests_active) + " / " + n(source.upstream_request_limit);
+  }
   function bytes(value) {
     if (!value && value !== 0) return "—";
     return value < 1048576 ? Math.round(value / 1024) + " КБ" : (value / 1048576).toFixed(1).replace(".", ",") + " МБ";
@@ -159,7 +163,7 @@
       data.cabins.forEach(item => {
         const row = element("div", "resource-cabin");
         row.append(element("span", "", item.name || "Кабинет " + item.slot));
-        row.append(element("strong", "", n(item.active_streams) + " / " + n(item.max_streams) + " потоков"));
+        row.append(element("strong", "", "Edem " + requestLoad(item) + " · В очереди: " + n(item.upstream_requests_waiting)));
         cabins.append(row);
       });
     }
@@ -432,9 +436,9 @@
       [
         ["Телевизоров на CDN", streamLive && active?.source_viewer_load
           ? n(active.source_viewer_load[String(slot)] || 0) : "—"],
-        ["Входящих потоков", (() => {
+        ["Запросы к Edem", (() => {
           const cabin = (data.cabins || []).find(c => Number(c.slot) === slot);
-          return cabin ? n(cabin.active_streams) + " / " + n(cabin.max_streams) : "—";
+          return requestLoad(cabin);
         })()],
         ["Видео в кэше", streamLive && video != null ? duration(video) : "—"],
         ["Новый сегмент", streamLive && source?.age_seconds != null
@@ -496,8 +500,9 @@
       online ? "● Система работает" : "● Шлюз недоступен", !online);
     badge("system-badge", online ? "● На связи" : "● Нет связи", !online);
     text("metric-channels", n(data.channels));
-    text("metric-streams", n(data.active_streams));
-    text("metric-capacity", data.max_streams !== null ? " / " + n(data.max_streams) : "");
+    text("metric-streams", n(data.upstream_requests_active));
+    text("metric-queue", n(data.upstream_requests_waiting));
+    text("metric-capacity", data.upstream_request_limit != null ? " / " + n(data.upstream_request_limit) : "");
     const percent = pct(data.epg.covered, data.channels);
     text("metric-coverage", percent === null ? "—" : percent.toLocaleString("ru-RU") + "%");
     text("metric-coverage-sub", percent === null ? "Идёт проверка EPG" : n(data.epg.covered) + " каналов с программой");
@@ -509,7 +514,7 @@
       ? "conic-gradient(#34465a 0% 100%)"
       : "conic-gradient(#73e7d0 0% " + percent + "%, #34465a " + percent + "% 100%)";
     text("status-gateway", online ? "Работает" : "Недоступен");
-    text("status-limit", n(data.max_streams));
+    text("status-limit", n(data.upstream_request_limit));
     text("status-delay", data.delay_seconds === null ? "—" : n(data.delay_seconds) + " с");
     text("status-epg-date", date(data.epg.updated_at));
     text("status-epg-size", bytes(data.epg.size_bytes));
@@ -523,7 +528,7 @@
     text("epg-file-size", bytes(data.epg.size_bytes));
     text("epg-programmes", n(data.epg.programmes));
     text("epg-updated", date(data.epg.updated_at));
-    text("sys-capacity", data.max_streams === null ? "—" : n(data.active_streams) + " / " + n(data.max_streams));
+    text("sys-capacity", requestLoad(data));
     text("sys-delay", data.delay_seconds === null ? "—" : data.delay_seconds + " с");
     text("sys-denials", n(data.stream_limit_denials));
     text("sys-timeouts", n(data.warmup_timeouts));

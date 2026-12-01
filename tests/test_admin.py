@@ -200,11 +200,13 @@ class AdminTests(unittest.TestCase):
             first_token: {
                 "channels": 2, "max_streams": 3, "delay_seconds": 60,
                 "active_streams": 1, "catalog_requests": 5,
+                "upstream_requests_active": 0, "upstream_requests_waiting": 0, "upstream_request_limit": 1,
                 "streams": [{"id": "channel-1", "channel": "Теория",
                              "ready": True, "cached_mib": 25}]},
             second["token"]: {
                 "channels": 2, "max_streams": 1, "delay_seconds": 60,
                 "active_streams": 1, "catalog_requests": 1,
+                "upstream_requests_active": 1, "upstream_requests_waiting": 2, "upstream_request_limit": 2,
                 "streams": [{"id": "channel-2", "channel": "Детский",
                              "ready": True, "cached_mib": 15}]},
         }
@@ -222,6 +224,10 @@ class AdminTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result["active_streams"], 2)
         self.assertEqual(result["max_streams"], 4)
+        self.assertEqual(result["upstream_requests_active"], 1)
+        self.assertEqual(result["upstream_requests_waiting"], 2)
+        self.assertEqual(result["upstream_request_limit"], 3)
+        self.assertEqual(result["cabins"][0]["upstream_requests_active"], 0)
         self.assertEqual(result["catalog_requests"], 6)
         self.assertEqual([row["profile_name"] for row in result["streams"]],
                          ["Основной", "Родители"])

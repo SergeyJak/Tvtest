@@ -108,6 +108,8 @@ class MultiViewUiTests(unittest.TestCase):
             expect(page.locator("#cdn-sources .cdn-session")).to_have_count(3)
             expect(page.locator("#cdn-viewer-count")).to_have_text("Телевизоров · 3")
             expect(page.locator("#viewer-summary")).to_contain_text("Входящих потоков: 2")
+            expect(page.locator("#metric-streams")).to_have_text("0")
+            expect(page.locator("#metric-queue")).to_have_text("0")
             tile = page.locator(f'.viewer-tile:has(button[data-channel="{second}"])')
             expect(tile).to_contain_text("Channel B")
             page.once("dialog", lambda dialog: dialog.accept("Мой телевизор"))
