@@ -522,8 +522,38 @@ class MultiChannelTests(unittest.TestCase):
 
 
 
+class SubscriptionAdmissionTests(unittest.TestCase):
+    def test_closed_worker_keeps_subscription_permit_until_read_finishes(self):
+        channels = multi.channels_from_entries([
+            ("A", "", "https://example.test/a"), ("B", "", "https://example.test/b")])
+        gate = multi.UpstreamSlots(1)
+        entered, finish = threading.Event(), threading.Event()
+
+        def run(gateway):
+            entered.set()
+            finish.wait(3)
+
+        one = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        two = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        try:
+            with patch.object(multi.Gateway, "run", run):
+                worker = one.start(channels[0].id)
+                self.assertIsNotNone(worker)
+                self.assertTrue(entered.wait(2))
+                worker.close()
+                self.assertIsNone(two.start(channels[1].id))
+                finish.set()
+                worker.worker.join(2)
+                self.assertFalse(worker.worker.is_alive())
+                self.assertIsNotNone(two.start(channels[1].id))
+        finally:
+            finish.set()
+            one.close()
+            two.close()
+
+
 class MultiChannelStartupTests(unittest.TestCase):
-    def test_saved_request_limit_keeps_both_prewarmed_channels_and_first_alias(self):
+    def test_saved_stream_limit_bounds_prewarm_and_keeps_first_alias(self):
         from iptv_profiles import ProfileStore
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -534,8 +564,9 @@ class MultiChannelStartupTests(unittest.TestCase):
             store = ProfileStore(profiles, path, None, token)
             store.update(1, store.get(1)["name"], max_streams=1)
             def check_startup(manager, *args):
-                self.assertEqual(list(manager.active), manager.order)
+                self.assertEqual(list(manager.active), manager.order[:1])
                 self.assertEqual(manager.upstream_slots.limit, 1)
+                self.assertEqual(manager.session_slots.limit, 1)
                 self.assertTrue(manager.active[manager.order[0]].pinned)
                 self.assertEqual(manager.legacy_channel_id, manager.order[0])
             with patch.object(multi.Gateway, "run", lambda gw: gw.stop.wait(2)), \
