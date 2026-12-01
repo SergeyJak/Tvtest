@@ -1458,31 +1458,29 @@ class ThreeCabinetTests(unittest.TestCase):
             self.assertIn((1, channel), self.registry.tunings)
             self.assertEqual(self.fetch_manifest(token, channel, device)[0], 200)
 
-    def test_identical_source_urls_share_subscription_permits(self):
-        with patch("iptv_profiles.download_playlist", return_value=PLAYLIST):
-            first, _ = self.store.update(2, "TV 2", "https://provider.example/shared", max_streams=2)
-            second, _ = self.store.update(3, "TV 3", "https://provider.example/shared", max_streams=1)
-        one = self.registry.resolve(first["token"])[0]
-        two = self.registry.resolve(second["token"])[0]
-        self.assertIs(one.upstream_slots, two.upstream_slots)
-        self.assertIs(one.session_slots, two.session_slots)
-        self.assertEqual(one.session_slots.limit, 1)
-        worker = one.start(one.order[0])
-        self.assertIsNotNone(worker)
-        self.assertIsNone(two.start(two.order[1], standby=True))
-        self.assertIsNone(two.start(two.order[1]))
-        self.assertFalse(worker.gateway.stop.is_set())
-        self.assertIsNone(one.start(one.order[1], standby=True))
-        self.assertEqual(json.loads(one.status(include_standby=True))["subscription_streams_active"], 1)
-        self.assertNotIn("subscription_group", json.loads(one.status()))
-        status = self.admin_state().gateway_status()
-        self.assertEqual(status["subscription_stream_limit"], 3)  # legacy 2 + shared 1
-        self.assertEqual(status["subscription_streams_active"], 1)
-        self.assertEqual(status["upstream_request_limit"], 3)
-        worker.close()
-        worker.worker.join(timeout=2)
-        self.assertFalse(worker.worker.is_alive())
-        self.assertIsNotNone(two.start(two.order[1]))
+    def test_duplicate_cdn_cabinets_each_keep_their_allocated_slot(self):
+        for multi in (False, True):
+            with self.subTest(multi=multi):
+                with patch("iptv_profiles.download_playlist", return_value=PLAYLIST):
+                    one, _ = self.store.update(1, "Main", "https://provider.example/shared", max_streams=1)
+                    two, _ = self.store.update(4, "Sergey", "https://provider.example/shared", max_streams=1)
+                if multi:
+                    (self.store.directory / "multi-output-1.enabled").touch()
+                self.reopen_gateway()
+                first = self.registry.resolve(one["token"])[0]
+                second = self.registry.resolve(two["token"])[0]
+                self.assertIs(first.session_slots, second.session_slots)
+                self.assertEqual(first.session_slots.limit, 2)
+                self.assertEqual(first.max_streams, 1)
+                self.assertEqual(second.max_streams, 1)
+                for manager, row, index in ((first, one, 0), (second, two, 1)):
+                    cid = manager.order[index]
+                    self.fill_cache(manager.start(cid), str(index))
+                    self.assertEqual(self.fetch_manifest(row["token"], cid, "tv" + str(index))[0], 200)
+                self.assertEqual(first.session_slots.in_use, 2)
+                self.assertIsNone(first.start(first.order[1], standby=True))
+                self.assertEqual(self.fetch_manifest(one["token"], first.order[0], "tv0")[0], 200)
+                self.assertEqual(self.fetch_manifest(two["token"], second.order[1], "tv1")[0], 200)
 
     def check_explicit_subscription_aliases(self, multi):
         from iptv_profiles import atomic_private_write

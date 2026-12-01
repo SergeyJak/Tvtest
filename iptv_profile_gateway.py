@@ -265,8 +265,15 @@ class ProfileRegistry:
             capacities[slot] = (max(default, limit), key)
         for key, members in groups.items():
             configured = [(row, limit) for row, limit in members if self.store.configured(row)] or members
-            limit = min(streams for _, streams in configured)
-            requests = min(row.get("max_requests", streams) for row, streams in configured)
+            # Identical playlist URLs represent per-cabinet allocations.
+            # Explicit subscription groups retain their shared ceiling.
+            duplicated = key[0] == "url" and len(configured) > 1
+            combine = sum if duplicated else min
+            limit = combine(streams for _, streams in configured)
+            requests = combine(row.get("max_requests", streams) for row, streams in configured)
+            if duplicated:
+                for row, allocation in members:
+                    capacities[row["slot"]] = (allocation, key)
             if key not in self.upstream_slots:
                 self.upstream_slots[key] = UpstreamSlots(requests)
                 self.session_slots[key] = UpstreamSlots(limit)
