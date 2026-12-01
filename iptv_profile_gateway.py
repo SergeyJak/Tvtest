@@ -404,6 +404,10 @@ class ProfileRegistry:
         An actively selected guest or an owner's worker is never a donor.
         """
         with self.lock:
+            # A selected guest stream is real playback even if its worker
+            # still has the standby flag. Protect it for every owner entry
+            # point, including multi-output and native manifest requests.
+            protected = set(protected) | self._selected_guest_workers(manager.profile_slot)
             worker = manager.start(cid, denial=denial, superseded=superseded,
                                    protected=protected, count_denial=False)
             if worker is not None:

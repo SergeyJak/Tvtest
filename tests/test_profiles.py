@@ -1582,6 +1582,38 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(managers[1].session_slots.in_use, 1)
         self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
 
+    def check_selected_standby_is_not_evicted_by_owner(self, multi):
+        from iptv_profiles import atomic_private_write
+        atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
+        tokens, managers = self.single_reserve_setup(multi)
+        for slot in (1, 2):
+            self.store.update(slot, self.store.get(slot)["name"], max_streams=1)
+        self.registry.resolve(tokens[1])
+        first, second = managers[1].order
+        busy = managers[4].start(first)
+        self.fill_cache(busy, "alias-owner")
+        reserve = managers[2].start(second, standby=True)
+        self.fill_cache(reserve, "selected-reserve")
+        self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
+        mux = self.registry.existing_failover(tokens[1], second)
+        self.assertEqual(mux.source_slot, 2)
+        self.assertIs(mux.source_stream, reserve)
+        self.assertTrue(reserve.standby)
+        # A new home request must not evict an already selected guest.
+        self.assertIsNone(self.registry.start_home(managers[2], first))
+        self.assertIs(managers[2].active[second], reserve)
+        self.assertFalse(reserve.gateway.stop.is_set())
+        self.assertEqual(managers[2].session_slots.in_use, 1)
+        self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
+        self.assertIs(mux.source_stream, reserve)
+        self.assertFalse(busy.gateway.stop.is_set())
+
+    def test_selected_standby_is_not_evicted_default(self):
+        self.check_selected_standby_is_not_evicted_by_owner(False)
+
+    def test_selected_standby_is_not_evicted_multi_output(self):
+        self.check_selected_standby_is_not_evicted_by_owner(True)
+
     def test_busy_primary_uses_ready_independent_reserve_default(self):
         self.check_busy_primary_uses_ready_independent_reserve(False)
 

@@ -302,7 +302,8 @@ class MultiGateway:
                     old = next((item for item in self.draining_reserves if item.owns_session), None)
                 if old is None and full and not standby:
                     idle = [item for item in self.active.values()
-                            if item.standby and not item.pinned and not item.pending_requests]
+                            if item.standby and not item.pinned and not item.pending_requests
+                            and item not in protected]
                     if not idle:
                         now = time.monotonic()
                         idle = [item for item in self.active.values()
