@@ -451,7 +451,7 @@ class ThreeCabinetTests(unittest.TestCase):
         playlist = "#EXTM3U\n#EXTINF:-1,VF Теория большого взрыва\nhttps://cdn.example/vf\n"
         for slot in (1, 2, 3):
             with patch("iptv_profiles.download_playlist", return_value=playlist):
-                row, _ = self.store.update(slot, f"TV {slot}", "https://provider.example/list")
+                row, _ = self.store.update(slot, f"TV {slot}", f"https://provider.example/list/{slot}")
             tokens.append(row["token"])
         third = self.registry.resolve(tokens[2])[0]
         cid = third.order[0]
@@ -478,7 +478,7 @@ class ThreeCabinetTests(unittest.TestCase):
             for n in (1, 2))
         for slot in (2, 3):
             with patch("iptv_profiles.download_playlist", return_value=playlist):
-                row, _ = self.store.update(slot, f"TV {slot}", "https://provider.example/list")
+                row, _ = self.store.update(slot, f"TV {slot}", f"https://provider.example/list/{slot}")
             manager = self.registry.resolve(row["token"])[0]
             requested = manager.order[1]
             mux, sources = self.registry.failover_for(row["token"], requested)

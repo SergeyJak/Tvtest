@@ -289,8 +289,10 @@ class ProfileRegistry:
     def _subscription_full(manager):
         if manager.session_slots is None:
             return False
-        state = manager.session_slots.snapshot()
-        return state["upstream_requests_active"] >= state["upstream_request_limit"]
+        with manager.session_slots.condition:
+            slots = manager.session_slots
+            draining = any(item.owns_session for item in manager.draining_reserves)
+            return slots.in_use > slots.limit or (slots.in_use == slots.limit and not draining)
 
     def _reload_routes(self):
         from iptv_multi import MultiGateway, channels_from_text
@@ -394,6 +396,7 @@ class ProfileRegistry:
                 cid = worker.channel.id
                 if (manager.active.get(cid) is worker and worker.standby
                         and not worker.pinned and not worker.pending_requests):
+                    manager.draining_reserves.add(worker)
                     worker.close()
                     del manager.active[cid]
 

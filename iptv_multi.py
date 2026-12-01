@@ -211,6 +211,7 @@ class MultiGateway:
         self.recycled_idle_streams = 0
         self.lock = threading.RLock()
         self.active: dict[str, ActiveStream] = {}
+        self.draining_reserves = weakref.WeakSet()
         self.stop = threading.Event()
         # The previous single-channel TV playlist pointed at /index.m3u8
         # and /segment/<seq>.ts. Keep those URLs working for one explicitly
@@ -286,7 +287,9 @@ class MultiGateway:
                     return None
                 full = len(self.active) >= self.max_streams or (slots and slots.in_use >= slots.limit)
                 old = None
-                if full and not standby:
+                if full and len(self.active) < self.max_streams:
+                    old = next((item for item in self.draining_reserves if item.owns_session), None)
+                if old is None and full and not standby:
                     idle = [item for item in self.active.values()
                             if item.standby and not item.pinned and not item.pending_requests]
                     if not idle:
@@ -316,7 +319,9 @@ class MultiGateway:
                 if old is not None:
                     old.owns_session = False
                     old.close()
-                    del self.active[old.channel.id]
+                    self.draining_reserves.discard(old)
+                    if self.active.get(old.channel.id) is old:
+                        del self.active[old.channel.id]
                     if not old.standby:
                         self.recycled_idle_streams += 1
             self.active[cid] = stream
