@@ -746,9 +746,20 @@ class ProfileRegistry:
                 if usable:
                     tuning.reserve_bad_since = None
                     chosen = slot
-                elif now - tuning.reserve_since < max(RESERVE_WARMUP_SECONDS, manager.startup_reserve + 20):
+                elif not ready_only and slot in serving:
+                    # Keep an already admitted, playable replacement while the
+                    # mux waits for its switch cooldown. Resetting reserve_since
+                    # on admission must not discard that replacement next poll.
+                    pending = [s for s, m, w in foreign if s != slot
+                               and s in candidates and candidates[s][1] is m
+                               and candidates[s][3] is w and candidates[s][4]
+                               and candidates[s][4]["switch_ready"]
+                               and mux.has_unpublished(w)]
+                    if pending:
+                        chosen = max(pending, key=lambda s: candidates[s][0])
+                if chosen is None and now - tuning.reserve_since < max(RESERVE_WARMUP_SECONDS, manager.startup_reserve + 20):
                     chosen = slot
-                else:
+                if chosen is None:
                     if tuning.reserve_bad_since is None:
                         tuning.reserve_bad_since = now
                     if now - tuning.reserve_bad_since < RESERVE_BAD_SECONDS:
@@ -759,7 +770,7 @@ class ProfileRegistry:
                                         and candidates[s][0][0] > 0
                                         and (candidates[s][3] is None or mux.has_unpublished(candidates[s][3]))
                                         and (worker is not mux.source_stream or
-                                             (candidates[s][4] and candidates[s][4]["stable"]))]
+                                             (candidates[s][4] and candidates[s][4]["switch_ready"]))]
                         if alternatives:
                             tuning.reserve_retry_after[slot] = now + RESERVE_RETRY_SECONDS
                             chosen = max(alternatives, key=lambda s: candidates[s][0])

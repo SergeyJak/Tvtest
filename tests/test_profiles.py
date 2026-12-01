@@ -1444,9 +1444,24 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIs(mux.source_stream, reserve)
         self.assertIsNotNone(tuning.reserve_bad_since)
         tuning.reserve_bad_since -= 100
+        # A proven replacement may be admitted before the switch cooldown ends.
+        mux.last_switch = time.monotonic()
+        replacement = managers[other_slot].active[cid]
+        status, playlist = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        self.assertNotIn("#EXT-X-DISCONTINUITY\n", playlist)
+        self.assertIs(mux.source_stream, reserve)
+        self.assertIs(tuning.sources[other_slot][1], replacement)
+        self.assertFalse(reserve.gateway.stop.is_set())
+        status, _ = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        self.assertIs(tuning.sources[other_slot][1], replacement)
+        self.assertFalse(replacement.gateway.stop.is_set())
+        mux.last_switch -= 30
         status, playlist = self.fetch_manifest(token, cid)
         self.assertEqual(status, 200)
         self.assertIn("#EXT-X-DISCONTINUITY\n", playlist)
+        self.assertTrue(reserve.gateway.stop.is_set())
         self.assertGreater(mux.next_sequence, next_number)
         self.assertEqual(mux.source_slot, other_slot)
         segment = next(line for line in reversed(playlist.splitlines()) if line.startswith("/"))
