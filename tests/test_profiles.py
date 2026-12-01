@@ -1342,6 +1342,60 @@ class ThreeCabinetTests(unittest.TestCase):
         managers = {slot: self.registry.resolve(token)[0] for slot, token in tokens.items()}
         return tokens, managers
 
+    def adaptive_setup(self, multi=False):
+        (self.store.directory / "adaptive-cdn.enabled").touch()
+        tokens, managers = self.single_reserve_setup(multi)
+        for slot in tokens:
+            self.store.update(slot, f"TV {slot}", max_streams=1)
+            self.registry.resolve(tokens[slot])
+        return tokens, managers
+
+    def check_adaptive_race_and_reclaim(self, multi):
+        tokens, managers = self.adaptive_setup(multi)
+        cid, second = managers[4].order
+        mux, candidates = self.registry.failover_for(tokens[4], cid, player="first")
+        self.assertEqual(len(candidates), 3)
+        sources = dict(candidates)
+        home = sources[4]
+        fast, medium = [worker for slot, worker in candidates if slot != 4]
+        for worker, ratio, name in ((home, 0.9, "slow"), (fast, 0.2, "fast"), (medium, 0.4, "medium")):
+            self.fill_cache(worker, name)
+            with worker.gateway.lock:
+                # The last published window has 18 seconds of contiguous
+                # headroom, enough to qualify as a measured reserve.
+                worker.gateway.delay = 18
+                worker.gateway.recent_segment_ratios.extend([ratio] * 3)
+        status, _ = self.fetch_manifest(tokens[4], cid, "first")
+        self.assertEqual(status, 200)
+        self.assertIs(mux.source_stream, fast)
+        tuning = self.registry.tunings[4]
+        self.assertEqual(len(tuning.sources), 2)
+        self.assertTrue(home.gateway.stop.is_set())
+        self.assertIn(medium, [w for _, w in tuning.sources.values()])
+        # Consume all free physical slots (different channels), then admit a
+        # new viewer. Only the unused medium lease may be reclaimed.
+        for slot, manager in managers.items():
+            if manager not in [m for m, _ in tuning.sources.values()]:
+                worker = manager.start(second, standby=True, count_denial=False)
+                if worker is not None:
+                    worker.pinned = True
+        donor_slot = next(slot for slot, (_, w) in tuning.sources.items() if w is medium)
+        new_mux, new_sources = self.registry.failover_for(tokens[donor_slot], second, player="second")
+        self.assertIsNotNone(new_mux)
+        self.assertTrue(medium.gateway.stop.is_set())
+        self.assertFalse(fast.gateway.stop.is_set())
+        self.assertIs(mux.source_stream, fast)
+        self.assertNotIn(fast, [w for _, w in new_sources])
+        self.assertEqual(len(tuning.sources), 1)
+        for manager in managers.values():
+            self.assertLessEqual(manager.session_slots.in_use, manager.session_slots.limit)
+
+    def test_adaptive_race_reclaims_only_unused_reserve_default(self):
+        self.check_adaptive_race_and_reclaim(False)
+
+    def test_adaptive_race_reclaims_only_unused_reserve_multi_output(self):
+        self.check_adaptive_race_and_reclaim(True)
+
     def check_single_reserve_limit(self, multi=False):
         tokens, managers = self.single_reserve_setup(multi)
         cid = managers[4].order[0]

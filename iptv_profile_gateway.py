@@ -93,6 +93,9 @@ class Tuning:
     reserve_since: float = 0.0
     reserve_bad_since: float | None = None
     reserve_retry_after: dict[int, float] = field(default_factory=dict)
+    adaptive_started: float = 0.0
+    adaptive_probe_until: float | None = None
+    adaptive_bad_since: dict[int, float] = field(default_factory=dict)
 
     def note_player(self, player, now):
         if player is not None:
@@ -163,6 +166,7 @@ class ManifestSelection:
     worker: ActiveStream | None = None
     playlist: bytes | None = None
     superseded: bool = False
+    handoff_worker: ActiveStream | None = None
 
 
 class ProfileRegistry:
@@ -185,6 +189,8 @@ class ProfileRegistry:
         self.session_slots[legacy_key] = legacy_manager.session_slots
         self.uniform_capacity = (store.directory / "two-streams-per-cabinet.enabled").exists()
         self.single_reserve = (store.directory / "single-reserve.enabled").is_file()
+        from iptv_adaptive_cdn import AdaptivePool
+        self.adaptive_pool = AdaptivePool(self) if (store.directory / "adaptive-cdn.enabled").is_file() else None
         self.lock = threading.RLock()
         self.last_mtime = -1
         self.managers = {}  # slot -> (revision, manager)
@@ -524,10 +530,23 @@ class ProfileRegistry:
             tuning = self.tunings[mux.home_slot]
             worker = dict(candidates).get(mux.home_slot)
             playlist = self.publish_failover(mux, token, request=tuning, player=player)
+            if self.adaptive_pool is not None:
+                return self._adaptive_manifest_selection(tuning, playlist)
             if worker is not None:
                 with tuning.manager.lock:
                     worker.pending_requests += 1
             return ManifestSelection(tuning, worker, playlist)
+
+    @staticmethod
+    def _adaptive_manifest_selection(tuning, playlist):
+        # The registry, not a pending request on a particular cabinet,
+        # protects the candidate leases. Extend HTTP warmup for a draining
+        # permit even when the first worker is borrowed from another cabinet.
+        candidates = [worker for _, worker in tuning.candidates()]
+        handoff = next((w for w in candidates if w.wait_for is not None), None)
+        if any(w.upstream_started_at is not None for w in candidates):
+            handoff = None
+        return ManifestSelection(tuning, None, playlist, handoff_worker=handoff)
 
     def _failover_enabled(self):
         return not self.closed and not (self.store.directory / "multicdn.disabled").exists()
@@ -552,6 +571,9 @@ class ProfileRegistry:
             wanted = manager.channels[cid]
             now = time.monotonic()
             self._prune_failovers(now)
+            if self.adaptive_pool is not None:
+                return self.adaptive_pool.select(home, manager, wanted, home, player, now,
+                                                 Tuning, ManifestCheckpoint, denial)
             tuning = self.tunings.get(home)
             retuning = tuning is not None and tuning.mux.channel_id != cid
             if not retuning and self._keep_guest_selection(tuning, now):
@@ -934,9 +956,13 @@ class ProfileRegistry:
             current.note_player(player, now)
             usage = self._guest_usage(mux.home_slot, now)
             previous = mux.source_stream
-            playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
+            if self.adaptive_pool is not None:
+                playlist = self.adaptive_pool.playlist(current, token, now)
+            else:
+                playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
             if playlist:
-                self._release_replaced_guest(current, previous)
+                if self.adaptive_pool is None:
+                    self._release_replaced_guest(current, previous)
                 current.checkpoint.reserve(self._checkpoint_path(mux.home_slot), mux.next_sequence)
             if playlist and mux.source_slot != mux.home_slot:
                 selected = current.sources.get(mux.source_slot)
