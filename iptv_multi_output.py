@@ -164,6 +164,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             tuning = self.tunings[self._session_key(mux.home_slot, mux.channel_id)]
             worker = dict(candidates).get(mux.home_slot)
             playlist = self.publish_failover(mux, token, request=tuning, player=player)
+            if self.adaptive_pool is not None:
+                return self._adaptive_manifest_selection(tuning, playlist)
             if worker is not None:
                 with tuning.manager.lock:
                     worker.pending_requests += 1
@@ -190,6 +192,9 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             now = time.monotonic()
             self._prune_failovers(now)
             session_key = self._session_key(home, cid)
+            if self.adaptive_pool is not None:
+                return self.adaptive_pool.select(home, manager, wanted, session_key, player, now,
+                                                 MultiOutputTuning, ManifestCheckpoint, denial)
             multi = isinstance(session_key, tuple)
             tuning = self.tunings.get(session_key)
             retuning = tuning is not None and tuning.mux.channel_id != cid
@@ -392,9 +397,13 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             current.note_player(player, now)
             usage = self._guest_usage(mux.home_slot, now, exclude_channel=mux.channel_id)
             previous = mux.source_stream
-            playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
+            if self.adaptive_pool is not None:
+                playlist = self.adaptive_pool.playlist(current, token, now)
+            else:
+                playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
             if playlist:
-                self._release_replaced_guest(current, previous)
+                if self.adaptive_pool is None:
+                    self._release_replaced_guest(current, previous)
                 current.checkpoint.reserve(self._checkpoint_path(key), mux.next_sequence)
             if playlist and mux.source_slot != mux.home_slot:
                 selected = current.sources.get(mux.source_slot)

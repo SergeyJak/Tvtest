@@ -126,7 +126,7 @@ class FailoverMux:
             "slow_segments": data.get("slow_segments"),
         }
 
-    def _alternates(self, streams, usage: dict[int, int]):
+    def _alternates(self, streams, usage: dict[int, int], *, allow_fresh_start=False):
         """Choose stable alternatives; home breaks a speed tie."""
         eligible = [slot for slot, stream in streams.items()
                     if stream is not self.source_stream
@@ -152,9 +152,12 @@ class FailoverMux:
                 ordered.insert(0, self.home_slot)
         # With no proven stable source, the initial home may still be playable.
         # Never use this exception for switching an existing viewer.
-        if (self.source_slot is None and not ordered and self.home_slot in streams
-                and self.source_health[self.home_slot]["fresh"]):
-            ordered.append(self.home_slot)
+        if self.source_slot is None and not ordered:
+            if allow_fresh_start:
+                ordered = sorted((slot for slot in streams if self.source_health[slot]["fresh"]),
+                                 key=rank, reverse=True)
+            elif self.home_slot in streams and self.source_health[self.home_slot]["fresh"]:
+                ordered.append(self.home_slot)
         return ordered
 
     def _prune_retired(self, now):
@@ -269,7 +272,8 @@ class FailoverMux:
         return True
 
     def playlist(self, token: str, candidates: list[tuple[int, object]], *,
-                 now: float | None = None, usage: dict[int, int] | None = None):
+                 now: float | None = None, usage: dict[int, int] | None = None,
+                 allow_fresh_start: bool = False):
         """Emit one stable HLS timeline, failing over on *published* video stalls.
 
         A CDN can continue downloading while the TV-facing HLS playlist is
@@ -310,7 +314,7 @@ class FailoverMux:
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
                           "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
-                for slot in self._alternates(sources, usage):
+                for slot in self._alternates(sources, usage, allow_fresh_start=allow_fresh_start):
                     if self._publish_from(slot, sources[slot], now, reason=reason):
                         break
                 else:

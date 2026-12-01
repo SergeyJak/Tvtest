@@ -729,15 +729,18 @@ def make_multi_handler(manager: MultiGateway, token: str,
                     waited = False
                     requested_at = time.monotonic()
                     deadline = requested_at + request_manager.startup_wait
-                    handoff = (stream is not None and stream.wait_for is not None
-                               and stream.upstream_started_at is None)
+                    handoff_stream = (selection.handoff_worker
+                                      if selection is not None and selection.handoff_worker is not None
+                                      else stream)
+                    handoff = (handoff_stream is not None and handoff_stream.wait_for is not None
+                               and handoff_stream.upstream_started_at is None)
                     if handoff:
                         # Draining an old request is not warming a new channel.
                         # Bound a stuck transport separately from the new source.
                         deadline += max(request_manager.timeout * 2, 1.0)
                     while raw is None and not request_manager.stop.is_set():
-                        if handoff and stream.upstream_started_at is not None:
-                            deadline = max(requested_at, stream.upstream_started_at) + request_manager.startup_wait
+                        if handoff and handoff_stream.upstream_started_at is not None:
+                            deadline = max(requested_at, handoff_stream.upstream_started_at) + request_manager.startup_wait
                             handoff = False
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
