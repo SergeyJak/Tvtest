@@ -16,6 +16,10 @@
     if (source?.upstream_requests_active == null || source.upstream_request_limit == null) return "—";
     return n(source.upstream_requests_active) + " / " + n(source.upstream_request_limit);
   }
+  function subscriptionLoad(source) {
+    if (source?.subscription_streams_active == null || source.subscription_stream_limit == null) return "—";
+    return n(source.subscription_streams_active) + " / " + n(source.subscription_stream_limit);
+  }
   function bytes(value) {
     if (!value && value !== 0) return "—";
     return value < 1048576 ? Math.round(value / 1024) + " КБ" : (value / 1048576).toFixed(1).replace(".", ",") + " МБ";
@@ -163,7 +167,7 @@
       data.cabins.forEach(item => {
         const row = element("div", "resource-cabin");
         row.append(element("span", "", item.name || "Кабинет " + item.slot));
-        row.append(element("strong", "", "Edem " + requestLoad(item) + " · В очереди: " + n(item.upstream_requests_waiting)));
+        row.append(element("strong", "", "Потоки " + subscriptionLoad(item) + " · HTTP " + requestLoad(item) + " · В очереди: " + n(item.upstream_requests_waiting)));
         cabins.append(row);
       });
     }
@@ -436,6 +440,7 @@
       [
         ["Телевизоров на CDN", streamLive && active?.source_viewer_load
           ? n(active.source_viewer_load[String(slot)] || 0) : "—"],
+        ["Потоки подписки", subscriptionLoad((data.cabins || []).find(c => Number(c.slot) === slot))],
         ["Запросы к Edem", (() => {
           const cabin = (data.cabins || []).find(c => Number(c.slot) === slot);
           return requestLoad(cabin);
@@ -514,7 +519,7 @@
       ? "conic-gradient(#34465a 0% 100%)"
       : "conic-gradient(#73e7d0 0% " + percent + "%, #34465a " + percent + "% 100%)";
     text("status-gateway", online ? "Работает" : "Недоступен");
-    text("status-limit", n(data.upstream_request_limit));
+    text("status-limit", n(data.subscription_stream_limit ?? data.upstream_request_limit));
     text("status-delay", data.delay_seconds === null ? "—" : n(data.delay_seconds) + " с");
     text("status-epg-date", date(data.epg.updated_at));
     text("status-epg-size", bytes(data.epg.size_bytes));
@@ -529,6 +534,7 @@
     text("epg-programmes", n(data.epg.programmes));
     text("epg-updated", date(data.epg.updated_at));
     text("sys-capacity", requestLoad(data));
+    text("sys-subscription-capacity", subscriptionLoad(data));
     text("sys-delay", data.delay_seconds === null ? "—" : data.delay_seconds + " с");
     text("sys-denials", n(data.stream_limit_denials));
     text("sys-timeouts", n(data.warmup_timeouts));
@@ -736,7 +742,7 @@
                    "Если в M3U нет XMLTV или хочешь указать другой", false, "url");
       const limitField = element("div", "profile-field");
       const limitId = "profile-" + slot + "-limit";
-      const limitLabel = element("label", "", "Параллельные запросы к Edem");
+      const limitLabel = element("label", "", "Лимит потоков Edem");
       limitLabel.htmlFor = limitId;
       const limitSelect = element("select", "");
       limitSelect.id = limitId;
@@ -747,13 +753,13 @@
         limitSelect.append(inherited);
       }
       [1, 2].forEach(value => {
-        const option = element("option", "", value + (value === 1 ? " запрос" : " запроса"));
+        const option = element("option", "", value + (value === 1 ? " поток" : " потока"));
         option.value = String(value);
         limitSelect.append(option);
       });
       limitSelect.value = profile.max_streams == null ? "" : String(profile.max_streams);
       limitField.append(limitLabel, limitSelect,
-        element("p", "profile-limit-note", "Основной и резервные каналы этого кабинета используют общую очередь загрузки плейлистов и сегментов."));
+        element("p", "profile-limit-note", "Ограничивает активные каналы и HTTP-запросы подписки. Для общих ключей применяется наименьший лимит среди кабинетов."));
       form.append(limitField);
       const save = element("button", "primary-btn profile-save-btn", "Сохранить кабинет ↗");
       save.type = "submit";
