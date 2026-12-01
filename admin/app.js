@@ -731,7 +731,7 @@
                    "Если в M3U нет XMLTV или хочешь указать другой", false, "url");
       const limitField = element("div", "profile-field");
       const limitId = "profile-" + slot + "-limit";
-      const limitLabel = element("label", "", "Максимум входящих потоков CDN");
+      const limitLabel = element("label", "", "Параллельные запросы к Edem");
       limitLabel.htmlFor = limitId;
       const limitSelect = element("select", "");
       limitSelect.id = limitId;
@@ -742,13 +742,13 @@
         limitSelect.append(inherited);
       }
       [1, 2].forEach(value => {
-        const option = element("option", "", value + (value === 1 ? " поток" : " потока"));
+        const option = element("option", "", value + (value === 1 ? " запрос" : " запроса"));
         option.value = String(value);
         limitSelect.append(option);
       });
       limitSelect.value = profile.max_streams == null ? "" : String(profile.max_streams);
       limitField.append(limitLabel, limitSelect,
-        element("p", "profile-limit-note", "Общий лимит основного и резервного входящих потоков этого CDN. При снижении уже работающие потоки не прерываются, новые ждут освобождения места."));
+        element("p", "profile-limit-note", "Основной и резервные каналы этого кабинета используют общую очередь загрузки плейлистов и сегментов."));
       form.append(limitField);
       const save = element("button", "primary-btn profile-save-btn", "Сохранить кабинет ↗");
       save.type = "submit";

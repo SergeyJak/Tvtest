@@ -1420,16 +1420,16 @@ class ThreeCabinetTests(unittest.TestCase):
         tokens, managers = self.single_reserve_setup(True)
         tokens[5] = self.configure_backup(5)
         managers[5] = self.registry.resolve(tokens[5])[0]
-        self.assertEqual(managers[5].max_streams, 1)
+        self.assertEqual(managers[5].upstream_slots.limit, 1)
         for slot, limit in ((1, 1), (2, 2), (3, 2), (4, 1), (5, 1)):
             before = self.store.get(slot)
             self.store.update(slot, before["name"], max_streams=limit)
             manager = self.registry.resolve(tokens[slot])[0]
             self.assertIs(manager, managers[slot])
-            self.assertEqual(manager.max_streams, limit)
+            self.assertEqual(manager.upstream_slots.limit, limit)
             self.assertEqual(self.store.get(slot)["revision"], before["revision"])
             self.assertEqual(self.store.get(slot)["token"], before["token"])
-        self.assertEqual(self.admin_state().gateway_status()["max_streams"], 7)
+        self.assertEqual(self.admin_state().gateway_status()["upstream_request_limit"], 7)
         cid = managers[5].order[0]
         mux, workers = self.registry.failover_for(tokens[5], cid)
         self.assertEqual(len(workers), 2)
@@ -1438,8 +1438,24 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(self.fetch_manifest(tokens[5], cid)[0], 200)
         self.assertEqual(mux.source_slot, 5)
         self.assertEqual(managers[5].telemetry_channel_id(cid), "p5:" + cid)
-        self.assertIsNone(managers[5].start(managers[5].order[1], standby=True))
+        self.assertIsNotNone(managers[5].start(managers[5].order[1], standby=True))
         self.assertFalse(dict(workers)[5].gateway.stop.is_set())
+
+    def test_two_primary_tvs_keep_their_manifests_with_one_edem_request_slot(self):
+        tokens, managers = self.single_reserve_setup(True)
+        token, manager = tokens[1], managers[1]
+        first, second = manager.order
+        self.store.update(1, self.store.get(1)["name"], max_streams=1)
+        self.registry.resolve(token)
+        self.assertEqual(manager.upstream_slots.limit, 1)
+        for channel, device in ((first, "tv1"), (second, "tv2")):
+            self.fill_cache(manager.start(channel), device)
+            self.assertEqual(self.fetch_manifest(token, channel, device)[0], 200)
+        self.store.update(1, self.store.get(1)["name"], max_streams=2)
+        self.registry.resolve(token)
+        for channel, device in ((first, "tv1"), (second, "tv2")):
+            self.assertIn((1, channel), self.registry.tunings)
+            self.assertEqual(self.fetch_manifest(token, channel, device)[0], 200)
 
     def test_capacity_change_does_not_replace_manager_or_existing_worker(self):
         token = self.configure_backup(4)
@@ -1451,11 +1467,11 @@ class ThreeCabinetTests(unittest.TestCase):
         self.store.update(4, "Sergey", max_streams=2)
         self.assertIs(self.registry.resolve(token)[0], manager)
         self.assertIs(manager.active[first], worker)
-        self.assertEqual(manager.max_streams, 2)
-        self.assertIsNotNone(manager.start(second, standby=True))
+        self.assertEqual(manager.upstream_slots.limit, 2)
+        self.assertIsNone(manager.start(second, standby=True))
         self.store.update(4, "Sergey", max_streams=1)
         self.assertIs(self.registry.resolve(token)[0], manager)
-        self.assertEqual(manager.max_streams, 1)
+        self.assertEqual(manager.upstream_slots.limit, 1)
         self.assertFalse(worker.gateway.stop.is_set())
         self.assertEqual(self.fetch_manifest(token, first)[0], 200)
 
@@ -1464,9 +1480,9 @@ class ThreeCabinetTests(unittest.TestCase):
         worker = self.base_manager.start(self.base_manager.order[0])
         self.store.update(1, "Основной", max_streams=1)
         self.assertIs(self.registry.resolve(token)[0], self.base_manager)
-        self.assertEqual(self.base_manager.max_streams, 1)
+        self.assertEqual(self.base_manager.upstream_slots.limit, 1)
         self.assertFalse(worker.gateway.stop.is_set())
-        self.assertIsNone(self.base_manager.start(self.base_manager.order[1], standby=True))
+        self.assertIsNotNone(self.base_manager.start(self.base_manager.order[1], standby=True))
 
     def test_uniform_capacity_two_streams_in_every_cabinet(self):
         (self.store.directory / "two-streams-per-cabinet.enabled").touch()

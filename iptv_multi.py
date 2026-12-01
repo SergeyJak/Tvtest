@@ -98,13 +98,30 @@ class UpstreamSlots:
         self.limit = limit
         self.in_use = 0
         self.condition = threading.Condition()
+        self.waiters = []
 
-    def acquire(self, timeout=None):
+    def acquire(self, timeout=None, *, stop=None):
+        # A worker filling its initial cache must yield to other channels
+        # between segments, even if it immediately asks for another permit.
+        ticket = object()
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self.condition:
-            if not self.condition.wait_for(lambda: self.in_use < self.limit, timeout):
+            self.waiters.append(ticket)
+            try:
+                while stop is None or not stop.is_set():
+                    if self.waiters[0] is ticket and self.in_use < self.limit:
+                        self.in_use += 1
+                        return True
+                    wait = None if deadline is None else deadline - time.monotonic()
+                    if wait is not None and wait <= 0:
+                        break
+                    if stop is not None:
+                        wait = min(wait, 0.25) if wait is not None else 0.25
+                    self.condition.wait(wait)
                 return False
-            self.in_use += 1
-            return True
+            finally:
+                self.waiters.remove(ticket)
+                self.condition.notify_all()
 
     def release(self):
         with self.condition:
@@ -120,7 +137,7 @@ class UpstreamSlots:
 
 
 class ActiveStream:
-    def __init__(self, channel: Channel, gateway: Gateway, slots: UpstreamSlots,
+    def __init__(self, channel: Channel, gateway: Gateway,
                  pinned: bool = False, standby: bool = False):
         self.channel = channel
         self.delivery_generation = str(time.monotonic_ns())
@@ -129,19 +146,8 @@ class ActiveStream:
         self.standby = standby
         self.accessed = time.monotonic()
         self.pending_requests = 0
-        self.worker = threading.Thread(target=self._run, args=(slots,), daemon=True)
+        self.worker = threading.Thread(target=gateway.run, daemon=True)
         self.worker.start()
-
-    def _run(self, slots: UpstreamSlots):
-        # A replaced worker may still be reading from the provider.
-        while not self.gateway.stop.is_set():
-            if slots.acquire(timeout=0.25):
-                try:
-                    if not self.gateway.stop.is_set():
-                        self.gateway.run()
-                finally:
-                    slots.release()
-                return
 
     def close(self):
         self.gateway.stop.set()
@@ -155,7 +161,7 @@ class MultiGateway:
                  startup_wait: float = 18, switch_grace: float = 20,
                  startup_reserve: float = 30, telemetry: Telemetry | None = None,
                  profile_slot: int = 1, require_startup_reserve: bool = False,
-                 prefer_owner_tuning: bool = False):
+                 prefer_owner_tuning: bool = False, upstream_slots=None):
         self.telemetry = telemetry
         self.profile_slot = profile_slot
         self.prefer_owner_tuning = prefer_owner_tuning
@@ -167,7 +173,7 @@ class MultiGateway:
         self.poll = poll
         self.cache_mib = cache_mib
         self.max_streams = max_streams
-        self.upstream_slots = UpstreamSlots(max_streams)
+        self.upstream_slots = upstream_slots or UpstreamSlots(max_streams)
         self.idle_seconds = idle_seconds
         self.startup_wait = startup_wait
         self.startup_reserve = min(startup_reserve, delay)
@@ -187,14 +193,6 @@ class MultiGateway:
         self.catalog_requests = 0
         self.legacy_manifest_requests = 0
         self.legacy_segment_requests = 0
-
-    def set_max_streams(self, limit):
-        # Do not destroy a worker or its cached HLS window to change capacity.
-        # If already over the new limit, no additional upstream can acquire
-        # a permit until existing downloads finish and workers drain.
-        with self.lock:
-            self.upstream_slots.resize(limit)
-            self.max_streams = limit
 
     def set_channels(self, channels: list[Channel]):
         self.channels = {c.id: c for c in channels}
@@ -226,14 +224,14 @@ class MultiGateway:
 
         gateway = Gateway(channel.url, delay=self.delay, timeout=self.timeout,
                           poll=self.poll, max_bytes=self.cache_mib * 1048576,
-                          source_refresher=refresh,
+                          source_refresher=refresh, upstream_slots=self.upstream_slots,
                           startup_reserve=None if pinned else self.startup_reserve,
                           fast_start=not pinned,
                           require_startup_reserve=self.require_startup_reserve,
                           on_event=record_event if self.telemetry else None)
         # The callback belongs to the gateway; a strong reference would retain its cache.
         gateway_ref = weakref.ref(gateway)
-        return ActiveStream(channel, gateway, self.upstream_slots, pinned, standby)
+        return ActiveStream(channel, gateway, pinned, standby)
 
     def start(self, cid: str, *, pinned: bool = False, standby: bool = False,
               denial: dict | None = None, superseded=None, protected=(),
@@ -255,11 +253,6 @@ class MultiGateway:
                     stream.standby = False  # Real viewers take precedence.
                 return stream
             self.sweep_locked()
-            # During a live limit reduction, replacing one worker cannot
-            # admit a new channel. Let existing viewers finish normally.
-            if len(self.active) > self.max_streams:
-                self.record_capacity_denial(denial, count=count_denial)
-                return None
             if len(self.active) >= self.max_streams and not standby:
                 # The cabinet owner can reclaim a standby even while a guest
                 # uses it. The guest mux keeps published segments and can
@@ -382,6 +375,7 @@ class MultiGateway:
                 "channels": len(self.channels),
                 "active_streams": len(summaries),
                 "max_streams": self.max_streams,
+                "upstream_request_limit": self.upstream_slots.limit,
                 "delay_seconds": self.delay,
                 "startup_wait_seconds": self.startup_wait,
                 "warmup_successes": self.warmup_successes,
@@ -870,9 +864,10 @@ def main(argv=None):
     telemetry = Telemetry(args.telemetry_db) if args.telemetry_db else None
     manager = MultiGateway(channels, args.playlist, private_url, args.delay,
                            args.timeout, args.poll, args.cache_mib,
-                           legacy_limit, args.idle_seconds,
+                           args.max_streams, args.idle_seconds,
                            args.startup_wait, args.switch_grace, args.startup_reserve,
-                           telemetry=telemetry, require_startup_reserve=args.require_startup_reserve)
+                           telemetry=telemetry, upstream_slots=UpstreamSlots(legacy_limit),
+                           require_startup_reserve=args.require_startup_reserve)
     try:
         token = load_or_create_token(args.token_file)
     except (OSError, UnicodeError, ValueError):
@@ -884,11 +879,8 @@ def main(argv=None):
             p.error(f"Expected exactly one prewarm channel named {name!r}, got {len(found)}")
         prewarm.append(found[0].id)
     prewarm = list(dict.fromkeys(prewarm))
-    if len(prewarm) > legacy_limit:
-        if "max_streams" not in primary_profile:
-            p.error("More prewarm channels than max-streams")
-        print(f"Cabinet 1 stream limit allows prewarming only the first {legacy_limit} channels.")
-        prewarm = prewarm[:legacy_limit]
+    if len(prewarm) > args.max_streams:
+        p.error("More prewarm channels than max-streams")
     # Preserve old /TOKEN/index.m3u8 and /TOKEN/segment/NN.ts links
     # only when the operator explicitly selects a known legacy channel.
     if prewarm:

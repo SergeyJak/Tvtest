@@ -258,6 +258,7 @@ class AdminState:
                 "telemetry_enabled": bool(data.get("telemetry_enabled")),
                 "active_streams": len(data.get("streams") or []),
                 "max_streams": data.get("max_streams", 0),
+                "upstream_request_limit": data.get("upstream_request_limit"),
             })
             for stream in data.get("streams") or []:
                 # Gateways are trusted, but expose only labels and known metrics.
@@ -284,6 +285,7 @@ class AdminState:
             "channels": total("channels"),
             "active_streams": len(streams),
             "max_streams": total("max_streams"),
+            "upstream_request_limit": total("upstream_request_limit"),
             "delay_seconds": statuses[0][1].get("delay_seconds"),
             "stream_limit_denials": total("stream_limit_denials"),
             "warmup_timeouts": total("warmup_timeouts"),

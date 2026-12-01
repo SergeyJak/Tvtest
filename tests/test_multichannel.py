@@ -500,25 +500,10 @@ class MultiChannelTests(unittest.TestCase):
         self.manager.sweep()
         self.assertIn(first.id, self.manager.active)
 
-    def test_denied_retune_preserves_both_viewers_while_over_limit(self):
-        a, b = self.channels
-        c, = multi.channels_from_entries([("C", "", "https://example.test/c")])
-        self.manager.set_channels([a, b, c])
-        first, second = self.manager.start(a.id), self.manager.start(b.id)
-        self.manager.set_max_streams(1)
-        denial = {}
-        self.assertIsNone(self.manager.start(c.id, superseded=first, protected={second}, denial=denial))
-        self.assertEqual(denial["max_streams"], 1)
-        self.assertEqual(self.manager.active, {a.id: first, b.id: second})
-        self.assertFalse(first.gateway.stop.is_set())
-        self.assertFalse(second.gateway.stop.is_set())
-        second.accessed -= self.manager.idle_seconds + 1
-        self.assertIsNotNone(self.manager.start(c.id, superseded=first))
-        self.assertEqual(set(self.manager.active), {c.id})
 
 
 class MultiChannelStartupTests(unittest.TestCase):
-    def test_saved_primary_limit_bounds_prewarm_and_keeps_first_alias(self):
+    def test_saved_request_limit_keeps_both_prewarmed_channels_and_first_alias(self):
         from iptv_profiles import ProfileStore
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -529,7 +514,8 @@ class MultiChannelStartupTests(unittest.TestCase):
             store = ProfileStore(profiles, path, None, token)
             store.update(1, store.get(1)["name"], max_streams=1)
             def check_startup(manager, *args):
-                self.assertEqual(list(manager.active), [manager.order[0]])
+                self.assertEqual(list(manager.active), manager.order)
+                self.assertEqual(manager.upstream_slots.limit, 1)
                 self.assertTrue(manager.active[manager.order[0]].pinned)
                 self.assertEqual(manager.legacy_channel_id, manager.order[0])
             with patch.object(multi.Gateway, "run", lambda gw: gw.stop.wait(2)), \
@@ -554,31 +540,35 @@ class MultiChannelStartupTests(unittest.TestCase):
                      patch.object(multi, "ThreadingHTTPServer"), patch("builtins.print"):
                     self.assertEqual(multi.main(args), 0)
 
-    def test_replacement_waits_for_inflight_upstream_request(self):
+    def test_two_live_channels_share_one_upstream_request_slot(self):
         channels = multi.channels_from_entries([
             ("A", "", "http://example.test/a"), ("B", "", "http://example.test/b")])
-        manager = multi.MultiGateway(channels, Path("unused"), max_streams=1)
+        manager = multi.MultiGateway(channels, Path("unused"), max_streams=2)
+        manager.upstream_slots.resize(1)
         reading, release, replacement = threading.Event(), threading.Event(), threading.Event()
 
-        def fetch(url, timeout):
-            if url == channels[0].url:
-                reading.set()
-                release.wait(5)
-            else:
+        def manifest(url, timeout):
+            if url == channels[1].url:
                 replacement.set()
-            raise OSError("offline")
+            return "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nclip.ts", url
 
-        with patch("iptv_gateway.media_manifest", side_effect=fetch):
+        def segment(url, timeout, max_bytes):
+            reading.set()
+            release.wait(5)
+            return b"video"
+
+        with patch("iptv_gateway.media_manifest", side_effect=manifest), \
+             patch("iptv_gateway.fetch_segment", side_effect=segment):
             first = manager.start(channels[0].id)
             second = None
             try:
                 self.assertTrue(reading.wait(2))
-                first.accessed -= 25
                 second = manager.start(channels[1].id)
                 self.assertIsNotNone(second)
                 self.assertFalse(replacement.wait(0.2), "upstream requests overlapped")
                 release.set()
                 self.assertTrue(replacement.wait(2))
+                self.assertFalse(first.gateway.stop.is_set())
             finally:
                 manager.close()
                 release.set()

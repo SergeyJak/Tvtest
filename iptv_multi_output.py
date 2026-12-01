@@ -80,10 +80,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             live_slots = set()
             for row in rows:
                 slot, token = row["slot"], row["token"]
-                limit = row.get("max_streams", 2 if self.uniform_capacity else (
-                    self.options["max_streams"] if slot == 1 else 1))
+                worker_limit, slots = self._capacity(row)
                 if slot == 1 and not row["source_url"]:
-                    self.legacy_manager.set_max_streams(limit)
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -105,13 +103,13 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     # channel IDs. New workers use the updated catalog.
                     with manager.lock:
                         manager.set_channels(channels)
-                        manager.set_max_streams(limit)
                 else:
                     opts = dict(self.options)
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = limit
+                    opts["max_streams"] = worker_limit
+                    opts["upstream_slots"] = slots
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
@@ -130,7 +128,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             for slot in list(self.managers):
                 if slot not in live_slots:
                     self.managers.pop(slot)[1].close()
-                self._end_cabin(slot)
+                    self._end_cabin(slot)
             self.routes = routes
 
     def _selected_guest_workers(self, home):

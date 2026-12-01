@@ -168,6 +168,7 @@ class ProfileRegistry:
     def __init__(self, store: ProfileStore, legacy_manager, legacy_token: str,
                  legacy_epg: Path | None, manager_options: dict):
         self.store = store
+        self.upstream_slots = {1: legacy_manager.upstream_slots}
         self.legacy_manager = legacy_manager
         self.legacy_token = legacy_token
         self.legacy_epg = legacy_epg
@@ -204,6 +205,20 @@ class ProfileRegistry:
             self._reload_routes()
             self.last_mtime = key
 
+    def _capacity(self, row):
+        from iptv_multi import UpstreamSlots
+
+        slot = row["slot"]
+        worker_limit = 2 if self.uniform_capacity else (
+            self.options["max_streams"] if slot == 1 else 1)
+        limit = row.get("max_streams", worker_limit)
+        slots = self.upstream_slots.get(slot)
+        if slots is None:
+            slots = self.upstream_slots[slot] = UpstreamSlots(limit)
+        else:
+            slots.resize(limit)
+        return worker_limit, slots
+
     def _reload_routes(self):
         from iptv_multi import MultiGateway, channels_from_text
 
@@ -214,10 +229,8 @@ class ProfileRegistry:
             live_slots = set()
             for row in rows:
                 slot, token = row["slot"], row["token"]
-                limit = row.get("max_streams", 2 if self.uniform_capacity else (
-                    self.options["max_streams"] if slot == 1 else 1))
+                worker_limit, slots = self._capacity(row)
                 if slot == 1 and not row["source_url"]:
-                    self.legacy_manager.set_max_streams(limit)
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -239,13 +252,13 @@ class ProfileRegistry:
                     # channel IDs. New workers use the updated catalog.
                     with manager.lock:
                         manager.set_channels(channels)
-                        manager.set_max_streams(limit)
                 else:
                     opts = dict(self.options)
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = limit
+                    opts["max_streams"] = worker_limit
+                    opts["upstream_slots"] = slots
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
