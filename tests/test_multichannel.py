@@ -523,6 +523,40 @@ class MultiChannelTests(unittest.TestCase):
 
 
 class SubscriptionAdmissionTests(unittest.TestCase):
+    def test_external_reserve_transfer_waits_for_donor_and_preserves_capacity(self):
+        channels = multi.channels_from_entries([
+            ("A", "", "https://example.test/a"), ("B", "", "https://example.test/b")])
+        gate = multi.UpstreamSlots(1)
+        donor = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        owner = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        entered, finish, successor_started = (threading.Event() for _ in range(3))
+        self.addCleanup(donor.close)
+        self.addCleanup(owner.close)
+        self.addCleanup(finish.set)
+
+        def run(gateway):
+            if gateway._url == channels[0].url:
+                entered.set()
+                finish.wait(5)
+            else:
+                successor_started.set()
+                gateway.stop.wait(5)
+
+        with patch.object(multi.Gateway, "run", run):
+            background = donor.start(channels[0].id, standby=True)
+            self.assertTrue(entered.wait(2))
+            with donor.lock, owner.lock:
+                successor = owner.start(channels[1].id, external_reserve=(donor, background))
+            self.assertIsNotNone(successor)
+            self.assertTrue(background.gateway.stop.is_set())
+            self.assertEqual(gate.in_use, 1)
+            self.assertNotIn(channels[0].id, donor.active)
+            self.assertFalse(successor_started.wait(0.2))
+            self.assertFalse(gate.acquire(timeout=0))
+            finish.set()
+            self.assertTrue(successor_started.wait(2))
+            self.assertEqual(gate.in_use, 1)
+
     def test_closed_worker_keeps_subscription_permit_until_read_finishes(self):
         channels = multi.channels_from_entries([
             ("A", "", "https://example.test/a"), ("B", "", "https://example.test/b")])
