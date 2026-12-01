@@ -84,6 +84,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 worker_limit, slots, sessions = self._capacity(row)
                 if slot == 1 and not row["source_url"]:
                     self.legacy_manager.max_streams = worker_limit
+                    self.legacy_manager.owner_reserved = "max_streams" in row and slot not in self.shared_subscriptions
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -125,6 +126,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     if cached:
                         cached[1].close()
                     self._end_cabin(slot)
+                with manager.lock:
+                    manager.owner_reserved = "max_streams" in row and slot not in self.shared_subscriptions
                 guide = self.store.guide_path(row)
                 if not self.store.guide_source(row):
                     guide = None
@@ -190,6 +193,11 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             multi = isinstance(session_key, tuple)
             tuning = self.tunings.get(session_key)
             retuning = tuning is not None and tuning.mux.channel_id != cid
+            new_selection = tuning is None or retuning
+            if not new_selection and self._keep_guest_selection(tuning, now):
+                tuning.note_player(player, now)
+                self._note_multi_device(session_key, player, now)
+                return tuning.mux, tuning.candidates()
             dedicated = player is not None and manager.prefer_owner_tuning and (
                 manager.max_streams == 1 or (self.uniform_capacity and home != 1))
             superseded = None
@@ -201,7 +209,9 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     return None, []
                 # IP and User-Agent can distinguish some legacy viewers, but
                 # matching signatures do not prove the same device.
-                if retuning and isinstance(player, str) and player in tuning.players and home in tuning.sources:
+                if (retuning and player in tuning.players and home in tuning.sources
+                        and (isinstance(player, str) or
+                             (manager.owner_reserved and manager.max_streams == 1))):
                     superseded = tuning.sources[home][1]
                 protected = self._selected_guest_workers(home)
             if multi:
@@ -228,6 +238,17 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                         if not shared:
                             superseded = old_worker
                             protected.discard(old_worker)
+                # A one-channel cabinet has one playback allocation. Its next
+                # selection replaces that allocation even for legacy clients
+                # that do not send a device ID.
+                if manager.max_streams == 1 and tuning is None and manager.owner_reserved:
+                    previous = next((other for other in self.tunings.values()
+                                     if other.mux.home_slot == home and other.mux.channel_id != cid), None)
+                    if previous is not None:
+                        old_source = previous.sources.get(home)
+                        if old_source is not None and old_source[0] is manager:
+                            superseded = old_source[1]
+                            protected.discard(superseded)
             worker = self.start_home(manager, cid, denial=denial, superseded=superseded,
                                      protected=protected, count_denial=False)
             # A new selection can bypass a busy home source with an already
@@ -250,9 +271,26 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 if history:
                     mux.switches = history.switches
                     mux.switch_events = history.events.copy()
+            if (require_ready and tuning is not None and not retuning
+                    and manager.owner_reserved and tuning.mux.source_slot is None
+                    and any(slot != home and not pair[1].gateway.stop.is_set()
+                            for slot, pair in tuning.sources.items())):
+                tuning.note_player(player, now)
+                return tuning.mux, tuning.candidates()
             if require_ready:
-                reserves, unavailable = self._reserves(home, manager, wanted, ready_only=True)
-                if not self._start_on_reserve(mux, reserves, now):
+                # A previous borrowed slot belongs to this departing
+                # selection only if no other tuning still references it.
+                # Ending it makes that allocation available for retune.
+                if manager.owner_reserved and manager.max_streams == 1:
+                    for old_key, old in list(self.tunings.items()):
+                        if (old.mux.home_slot == home and old.mux.channel_id != cid
+                                and old.mux.source_slot not in (None, home)
+                                and not any(other != player and now - seen < SESSION_IDLE_SECONDS
+                                            for other, seen in old.players.items())):
+                            self._end_tuning(old_key)
+                reserves, unavailable, admitted = self._start_available_guest(
+                    home, manager, wanted, mux, now)
+                if not admitted:
                     manager.record_capacity_denial(None)
                     return None, []
             if tuning is None or retuning:
@@ -268,10 +306,17 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 elif not require_ready:
                     mux.restart_session(time.monotonic())
                 tuning = self.tunings[session_key] = MultiOutputTuning(mux, manager, checkpoint, player_limit=32 if multi else 2)
+            if multi and manager.max_streams == 1 and new_selection:
+                for old_key, old in list(self.tunings.items()):
+                    if old_key != session_key and old.mux.home_slot == home:
+                        self._end_tuning(old_key, reserves.values() if require_ready else ())
             tuning.note_player(player, now)
             self._note_multi_device(session_key, player, now)
             if not require_ready:
-                reserves, unavailable = self._reserves(home, manager, wanted)
+                if manager.owner_reserved and worker is None:
+                    reserves, unavailable = self._single_reserve(home, manager, wanted)
+                else:
+                    reserves, unavailable = self._reserves(home, manager, wanted)
             sources = {home: (manager, worker)} if worker is not None else {}
             if worker is None:
                 unavailable[home] = {"state": "STREAM_LIMIT", **(denial or {})}
@@ -346,7 +391,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 return None
             current.note_player(player, now)
             usage = self._guest_usage(mux.home_slot, now, exclude_channel=mux.channel_id)
-            playlist = mux.playlist(token, current.candidates(), now=now, usage=usage)
+            playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
             if playlist:
                 current.checkpoint.reserve(self._checkpoint_path(key), mux.next_sequence)
             if playlist and mux.source_slot != mux.home_slot:
