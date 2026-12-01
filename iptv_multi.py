@@ -262,10 +262,10 @@ class MultiGateway:
 
     def start(self, cid: str, *, pinned: bool = False, standby: bool = False,
               denial: dict | None = None, superseded=None, protected=(),
-              count_denial: bool = True) -> ActiveStream | None:
+              count_denial: bool = True, external_reserve=None) -> ActiveStream | None:
         """Start a requested channel; do not silently evict active viewers."""
         with self.lock:
-            if cid not in self.channels:
+            if self.stop.is_set() or cid not in self.channels:
                 return None
             if cid in self.active:
                 stream = self.active[cid]
@@ -287,7 +287,18 @@ class MultiGateway:
                     return None
                 full = len(self.active) >= self.max_streams or (slots and slots.in_use >= slots.limit)
                 old = None
-                if full and len(self.active) < self.max_streams:
+                old_manager = self
+                # The registry holds both manager locks for an external handoff.
+                # Never borrow a real viewer's reservation or exceed local capacity.
+                if (external_reserve is not None and not standby and slots is not None
+                        and slots.in_use == slots.limit and len(self.active) < self.max_streams):
+                    donor, candidate = external_reserve
+                    if (donor is not self and donor.session_slots is slots
+                            and candidate.owns_session and candidate.standby
+                            and not candidate.pinned and not candidate.pending_requests
+                            and donor.active.get(candidate.channel.id) is candidate):
+                        old, old_manager = candidate, donor
+                if old is None and full and len(self.active) < self.max_streams:
                     old = next((item for item in self.draining_reserves if item.owns_session), None)
                 if old is None and full and not standby:
                     idle = [item for item in self.active.values()
@@ -319,9 +330,9 @@ class MultiGateway:
                 if old is not None:
                     old.owns_session = False
                     old.close()
-                    self.draining_reserves.discard(old)
-                    if self.active.get(old.channel.id) is old:
-                        del self.active[old.channel.id]
+                    old_manager.draining_reserves.discard(old)
+                    if old_manager.active.get(old.channel.id) is old:
+                        del old_manager.active[old.channel.id]
                     if not old.standby:
                         self.recycled_idle_streams += 1
             self.active[cid] = stream
@@ -675,7 +686,8 @@ def make_multi_handler(manager: MultiGateway, token: str,
                 if selection is None:
                     tuning = None
                     raw = None
-                    stream = request_manager.start(cid, denial=denial)
+                    stream = (profile_registry.start_home(request_manager, cid, denial=denial)
+                              if profile_registry is not None else request_manager.start(cid, denial=denial))
                     if stream is not None:
                         with request_manager.lock:
                             stream.pending_requests += 1
