@@ -1515,6 +1515,81 @@ class ThreeCabinetTests(unittest.TestCase):
     def test_explicit_alias_group_multi_output_registry(self):
         self.check_explicit_subscription_aliases(True)
 
+    def check_shared_owner_reclaims_background_reserve(self, multi):
+        from iptv_profiles import atomic_private_write
+        atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
+        tokens, managers = self.single_reserve_setup(multi)
+        self.store.update(1, self.store.get(1)["name"], max_streams=1)
+        self.registry.resolve(tokens[1])
+        owner, alias = managers[1], managers[4]
+        first, second = owner.order
+        # The alias holds the only permit in a background reserve. An
+        # independent cabinet has an active viewer using its own subscription.
+        foreign = managers[2].start(first)
+        self.fill_cache(foreign, "foreign-home")
+        mux, _ = self.registry.failover_for(tokens[2], first, player="foreign-tv")
+        self.assertEqual(self.fetch_manifest(tokens[2], first, "foreign-tv")[0], 200)
+        self.assertEqual(mux.source_slot, 2)
+        # Ensure this exact alias is the unused reserve, irrespective of
+        # the reserve ranking of otherwise identical fixture sources.
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        prior = {pair for slot, pair in tuning.sources.items() if slot != 2}
+        tuning.sources = {2: (managers[2], foreign)}
+        self.registry._release_unused(prior)
+        # Drain any old reservation of the shared group before setting up
+        # the deterministic donor.
+        for _, worker in prior:
+            if worker.standby:
+                worker.worker.join(2)
+        donor = alias.start(first, standby=True)
+        self.assertIsNotNone(donor)
+        tuning.sources[4] = (alias, donor)
+        self.assertEqual(owner.session_slots.in_use, 1)
+        _, sources = self.registry.failover_for(tokens[1], second, player="owner-tv")
+        own = dict(sources)[1]
+        self.assertTrue(donor.gateway.stop.is_set())
+        self.assertNotIn(first, alias.active)
+        self.assertNotIn(4, tuning.sources)
+        self.assertFalse(foreign.gateway.stop.is_set())
+        self.assertEqual(owner.session_slots.in_use, 1)
+        self.fill_cache(own, "owner")
+        self.assertEqual(self.fetch_manifest(tokens[1], second, "owner-tv")[0], 200)
+        self.assertEqual(self.registry.existing_failover(tokens[1], second).source_slot, 1)
+        self.assertEqual(self.fetch_manifest(tokens[2], first, "foreign-tv")[0], 200)
+
+    def test_shared_owner_reclaims_background_reserve_default(self):
+        self.check_shared_owner_reclaims_background_reserve(False)
+
+    def test_shared_owner_reclaims_background_reserve_multi_output(self):
+        self.check_shared_owner_reclaims_background_reserve(True)
+
+    def check_busy_primary_uses_ready_independent_reserve(self, multi):
+        from iptv_profiles import atomic_private_write
+        atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
+        tokens, managers = self.single_reserve_setup(multi)
+        self.store.update(1, self.store.get(1)["name"], max_streams=1)
+        self.registry.resolve(tokens[1])
+        first, second = managers[1].order
+        # A real viewer on the alias consumes the shared subscription.
+        busy = managers[4].start(first)
+        self.fill_cache(busy, "alias-owner")
+        # A different subscription already has the desired channel cached.
+        backup = managers[2].start(second)
+        self.fill_cache(backup, "independent")
+        self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
+        mux = self.registry.existing_failover(tokens[1], second)
+        self.assertEqual(mux.source_slot, 2)
+        self.assertFalse(busy.gateway.stop.is_set())
+        self.assertFalse(backup.gateway.stop.is_set())
+        self.assertEqual(managers[1].session_slots.in_use, 1)
+        self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
+
+    def test_busy_primary_uses_ready_independent_reserve_default(self):
+        self.check_busy_primary_uses_ready_independent_reserve(False)
+
+    def test_busy_primary_uses_ready_independent_reserve_multi_output(self):
+        self.check_busy_primary_uses_ready_independent_reserve(True)
+
     def test_capacity_change_does_not_replace_manager_or_existing_worker(self):
         token = self.configure_backup(4)
         manager = self.registry.resolve(token)[0]
