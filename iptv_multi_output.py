@@ -391,8 +391,10 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 return None
             current.note_player(player, now)
             usage = self._guest_usage(mux.home_slot, now, exclude_channel=mux.channel_id)
+            previous = mux.source_stream
             playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
             if playlist:
+                self._release_replaced_guest(current, previous)
                 current.checkpoint.reserve(self._checkpoint_path(key), mux.next_sequence)
             if playlist and mux.source_slot != mux.home_slot:
                 selected = current.sources.get(mux.source_slot)

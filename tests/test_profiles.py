@@ -1391,6 +1391,8 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIsNotNone(tuning.reserve_bad_since)
         tuning.reserve_bad_since -= RESERVE_BAD_SECONDS + 1
         self.fill_cache(bad, "other")
+        # Historical errors do not disqualify a recovered, measured source.
+        bad.gateway.recent_segment_ratios.extend((0.3, 0.4, 0.5))
         _, workers = self.registry.failover_for(tokens[4], cid)
         self.assertEqual(set(dict(workers)), {4, 1})
         self.assertTrue(good.gateway.stop.is_set())

@@ -663,9 +663,18 @@ class ProfileRegistry:
         now = time.monotonic()
         tuning = next((t for t in self.tunings.values()
                        if t.mux.home_slot == home and t.mux.channel_id == wanted.id), None)
-        previous = next(((slot, manager, worker)
-                         for slot, (manager, worker) in tuning.sources.items()
-                         if slot != home), None) if tuning else None
+        foreign = [(slot, manager, worker) for slot, (manager, worker) in tuning.sources.items()
+                   if slot != home] if tuning else []
+        # A previous serving source takes precedence over an uncommitted
+        # replacement, even if both are briefly present in the candidate map.
+        previous = next((pair for pair in foreign if pair[2] is tuning.mux.source_stream),
+                        foreign[0] if foreign else None)
+        serving = {}
+        if previous and previous[2] is tuning.mux.source_stream:
+            slot, manager, worker = previous
+            with manager.lock:
+                if manager.active.get(worker.channel.id) is worker and not worker.gateway.stop.is_set():
+                    serving[slot] = (manager, worker)
         claimed = {slot for t in self.tunings.values() if t is not tuning
                    for slot, (_, worker) in t.sources.items()
                    if slot != t.mux.home_slot and not worker.gateway.stop.is_set()}
@@ -731,7 +740,7 @@ class ProfileRegistry:
                 # A stale download can still feed the TV from cache. Conversely
                 # a fresh download may never advance the published HLS window.
                 if worker is mux.source_stream:
-                    usable = not stalled or mux.has_unpublished(worker)
+                    usable = (not stalled or mux.has_unpublished(worker)) and not health["pressured"]
                 else:
                     usable = health["stable"] and (not stalled or mux.has_unpublished(worker))
                 if usable:
@@ -766,9 +775,10 @@ class ProfileRegistry:
             slot, manager, worker = previous
             if (chosen != slot or candidates[slot][1] is not manager
                     or candidates[slot][3] is not worker):
-                tuning.sources.pop(slot, None)
-                self._release_unused([(manager, worker)])
-                tuning.reserve_bad_since = None
+                if slot not in serving:
+                    tuning.sources.pop(slot, None)
+                    self._release_unused([(manager, worker)])
+                    tuning.reserve_bad_since = None
 
         for slot in candidates:
             if slot != chosen:
@@ -776,7 +786,7 @@ class ProfileRegistry:
                                      tuning.reserve_retry_after.get(slot, 0) > now
                                      else "RESERVE_NOT_SELECTED"}
         if chosen is None:
-            return {}, unavailable
+            return serving if not ready_only else {}, unavailable
         _, manager, matching, existing, _ = candidates[chosen]
         with manager.lock:
             if ready_only:
@@ -789,7 +799,12 @@ class ProfileRegistry:
                 worker = manager.start(matching, standby=True, denial=capacity, count_denial=False)
                 if worker is None:
                     unavailable[chosen] = {"state": "STREAM_LIMIT", **capacity}
-                    return {}, unavailable
+                    return serving, unavailable
+        # Keep the actual playing reserve alive until the mux has committed
+        # new video. Never turn a failed admission into a playback cut.
+        if not ready_only:
+            serving[chosen] = (manager, worker)
+            return serving, unavailable
         return {chosen: (manager, worker)}, unavailable
 
     def _reserves(self, home, owner, wanted, *, ready_only=False):
@@ -875,6 +890,20 @@ class ProfileRegistry:
             return reserves, unavailable, True
         return {}, unavailable, False
 
+    def _release_replaced_guest(self, tuning, previous):
+        mux = tuning.mux
+        if previous is None or previous is mux.source_stream:
+            return
+        foreign = {slot: pair for slot, pair in tuning.sources.items() if slot != mux.home_slot}
+        if len(foreign) < 2:
+            return
+        dropped = []
+        for slot, pair in foreign.items():
+            if pair[1] is previous:
+                del tuning.sources[slot]
+                dropped.append(pair)
+        self._release_unused(dropped)
+
     def _playback_candidates(self, tuning, now):
         # A warming home must not hide a ready stable reserve.
         return tuning.candidates()
@@ -893,8 +922,10 @@ class ProfileRegistry:
                 return None  # An earlier manifest request finished warming after a retune.
             current.note_player(player, now)
             usage = self._guest_usage(mux.home_slot, now)
+            previous = mux.source_stream
             playlist = mux.playlist(token, self._playback_candidates(current, now), now=now, usage=usage)
             if playlist:
+                self._release_replaced_guest(current, previous)
                 current.checkpoint.reserve(self._checkpoint_path(mux.home_slot), mux.next_sequence)
             if playlist and mux.source_slot != mux.home_slot:
                 selected = current.sources.get(mux.source_slot)

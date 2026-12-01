@@ -263,14 +263,17 @@ class FailoverMux:
                 current = None
 
             fresh = current is not None and self.source_health[selected]["fresh"]
-            if fresh:
-                self._publish_from(selected, current, now)
+            # Even a temporarily stale upstream may still advance playback
+            # from its contiguous cache. Do not switch merely on stale download
+            # age while that cache is still feeding the television.
+            advanced = current is not None and self._publish_from(selected, current, now)
+            needs_replacement = not fresh and not advanced
 
             stalled = now - self.last_progress >= PUBLISH_STALL_SECONDS
             pressured = current is not None and self.source_health[selected]["pressured"]
             can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
             self.backup_blocker = None
-            if can_switch and (not fresh or stalled or pressured):
+            if can_switch and (needs_replacement or stalled or pressured):
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
                           "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
@@ -279,12 +282,8 @@ class FailoverMux:
                         break
                 else:
                     self.backup_blocker = "NO_READY_BACKUP"
-            elif not can_switch and (not fresh or stalled or pressured):
+            elif not can_switch and (needs_replacement or stalled or pressured):
                 self.backup_blocker = "SWITCH_COOLDOWN"
-
-            # A stale provider can still have minutes of playable local video.
-            if not fresh and current is not None and current is self.source_stream:
-                self._publish_from(selected, current, now)
 
             if not self.history:
                 return None

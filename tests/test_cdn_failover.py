@@ -98,6 +98,21 @@ class MultiCdnTests(unittest.TestCase):
         self.assertEqual(mux.switch_events[-1]["reason"], "BUFFER_PRESSURE")
         self.assertEqual(mux.switches, 1)
 
+    def test_stale_source_with_unseen_buffer_does_not_switch(self):
+        mux = FailoverMux()
+        a, b = FakeStream("home"), FakeStream("backup")
+        sources = [(1, a), (2, b)]
+        mux.playlist("tv", sources, now=100)
+        a.gateway.fresh = False
+        a.gateway.segments.append((103, 6.0))
+        a.gateway.payload[103] = b"buffered"
+        mux.playlist("tv", sources, now=120)
+        self.assertEqual(mux.source_slot, 1)
+        self.assertEqual(mux.history[-1].content, b"buffered")
+        self.assertEqual(mux.switches, 0)
+        mux.playlist("tv", sources, now=126)
+        self.assertEqual(mux.source_slot, 2)
+
     def test_slow_source_with_enough_buffer_does_not_switch(self):
         mux = FailoverMux()
         a, b = FakeStream("home"), FakeStream("backup")
