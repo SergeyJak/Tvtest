@@ -1026,7 +1026,7 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIn("Buffer warming up", message)
         self.assertEqual(list(manager.active), [first])
 
-    def test_owner_can_reclaim_a_selected_standby_without_breaking_other_cabinets(self):
+    def test_owner_can_reclaim_standby_after_guest_switches_away(self):
         primary = self.store.get(1)["token"]
         guest = self.configure_backup(2)
         owner = self.configure_backup(3, PLAYLIST + OTHER.split("\n", 1)[1])
@@ -1047,6 +1047,15 @@ class ThreeCabinetTests(unittest.TestCase):
         self.fill_cache(workers[2], "guest-home")
         self.fill_cache(workers[1], "primary-home")
         self.assertEqual(self.fetch_manifest(primary, first)[0], 200)
+        # A serving guest may not be evicted merely because its home recovers.
+        self.assertEqual(self.fetch_tv_url(guest_url)[0], 200)
+        self.assertEqual(mux.source_slot, 3)
+        # Only a real source failure permits a switch. Then the no-longer
+        # selected standby can be reclaimed without interrupting playback.
+        borrowed.gateway.last_segment_download -= 90
+        mux.last_switch -= 25
+        self.assertEqual(self.fetch_tv_url(guest_url)[0], 200)
+        self.assertEqual(mux.source_slot, 2)
         manager.startup_wait = 3
 
         for cid in (second, third, second):
@@ -1643,7 +1652,9 @@ class ThreeCabinetTests(unittest.TestCase):
             self.store.update(slot, self.store.get(slot)["name"], max_streams=1)
         self.registry.resolve(tokens[1])
         first, second = managers[1].order
-        busy = managers[4].start(first)
+        # Occupy the shared alias with the *other* channel so it cannot
+        # accidentally be selected as a ready mirror for the owner.
+        busy = managers[4].start(second)
         self.fill_cache(busy, "alias-owner")
         reserve = managers[2].start(second, standby=True)
         self.fill_cache(reserve, "selected-reserve")
