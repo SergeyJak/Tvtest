@@ -92,14 +92,24 @@ In this mode each active home/channel tuning can allocate at most one foreign re
 
 Quality ranking is based on currently observed worker counters, not a persistent quality leaderboard; the selection is not guaranteed to identify a globally optimal CDN. Four configured two-slot cabinets still cap upstream slots at eight, and a single tuning references at most two sources (actual worker count can temporarily include cached/owner channels unrelated to that tuning). Validate on real TVs before enabling broadly.
 
-## Fifth cabinet and simultaneous Edem requests
+## Fifth cabinet and shared Edem subscription limits
 
-The four-to-five migration preserves tokens, source URLs, EPG settings and revisions. It saves the previous private configuration as `profiles.pre-cabinet-5.json`. Cabinet 5 starts unconfigured with a limit of one concurrent Edem request.
+The four-to-five migration preserves tokens, source URLs, EPG settings and revisions. It saves the previous private configuration as `profiles.pre-cabinet-5.json`. Cabinet 5 starts unconfigured with a limit of one active upstream channel.
 
-**Параллельные запросы к Edem** controls simultaneous HLS fetches through that source cabinet. Its owner channels and reserves share the same gate for manifests, segments and channel URL refreshes. The proposed limits 1, 2, 2, 1, 1 allow seven simultaneous upstream requests across five configured cabinets. Lowering a limit lets outstanding reads finish before admitting more. Local cache hits consume no permits.
+**Лимит потоков Edem** caps both active upstream channel workers and concurrent HLS requests. Two different channels use two playback permits even when their HTTP reads never overlap. Viewers of a channel already cached by the same manager reuse its worker. Main and standby workers count toward the subscription limit. A stopped worker retains its permit until its in-flight read has finished and the worker exits. Lowering a limit lets existing workers finish normally and prevents additional admission until the count is below the new limit.
 
-Channel workers, prewarming and viewer routing follow their existing gateway settings. The status field `max_streams` describes worker capacity and `upstream_request_limit` describes the Edem request limit. The saved per-profile key remains `max_streams` for compatibility. Older cabinets without an explicit request setting inherit the previous default. With single-reserve enabled the fifth cabinet participates as an independent source. With that flag disabled cabinets 4 and 5 stay isolated.
+Identical configured M3U source URLs share both gates automatically (unless an explicit alias group is configured for those cabinets). For different CDN URLs that use the same provider key, configure **all** cabinets using that key in a private file `.iptv_profiles/shared-subscriptions.json` before restarting during a viewing break. Example only, if cabinets 1 and 4 really use one key:
+
+```json
+[[1, 4]]
+```
+
+The file must have mode 0600; it contains cabinet numbers, never credentials. Multiple disjoint groups are supported. Group membership is read at gateway startup; to change it, stop playback, update the file, and restart the gateway. Assign all aliases of the same key to the same group, including any aliases with identical M3U URLs. The service uses the minimum configured limit of the group's configured cabinets. Independent keys remain independent. Do not copy this example until the actual cabinet-to-subscription mapping is verified. URLs with different credentials cannot be reliably classified by hostname or CDN alone.
+
+A cabinet sharing the home subscription is excluded as an independent standby. Other reserve routing and owner priority are unchanged. If a subscription is full, an additional channel is denied rather than taking another cabinet's active worker. The existing ready-reserve fallback may still be used. The fifth cabinet can participate with single-reserve enabled; without it, cabinets 4 and 5 stay isolated.
+
+The admin monitor shows actual active subscription workers separately from concurrent HTTP reads and the queue. Totals deduplicate shared gates. The saved per-profile key remains `max_streams` for compatibility; the monitor distinguishes local worker capacity from the subscription limit. Local cache hits consume no HTTP permits. Only transfer time, not queue waiting, counts toward CDN slow-download events. The seven-minute mock HLS transport test verifies request serialization, not the provider's playback allowance.
 
 Before downgrading to a four-cabinet revision restore a compatible private profile configuration, preserving any subsequent user changes separately.
 
-The operator dashboard samples active Edem reads, the request limit and the number waiting at each poll. Only time spent fetching a segment counts toward CDN slow-download events. The request limiter is local traffic scheduling. Edem describes its standard playlist allowance in terms of two simultaneous devices. Its published FAQ does not document how its servers identify an active playback session. Serializing HTTP reads cannot establish compliance with device allowances. [Provider FAQ](https://iedem.tv/support/faq)
+This is conservative local admission, not a guarantee of how Edem counts devices or retains ended sessions. Verify actual subscription entitlements and test concurrent playback on real TVs before rollout. [Provider FAQ](https://iedem.tv/support/faq)
