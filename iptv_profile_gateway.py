@@ -698,7 +698,7 @@ class ProfileRegistry:
                     continue
                 health = FailoverMux._health(worker) if worker is not None else None
                 occupied = len(manager.active)
-                if ready_only and not (health and health["fresh"]):
+                if ready_only and not (health and health["stable"]):
                     unavailable[slot] = {"state": "NOT_READY"}
                     continue
                 if worker is None and (occupied >= manager.max_streams or self._subscription_full(manager)):
@@ -711,8 +711,10 @@ class ProfileRegistry:
                 # Unknown cold sources have no measured channel quality.
                 if health is not None:
                     age = health["age_seconds"]
-                    rank = (2 if health["fresh"] else 0,
-                            -(health["errors"] or 0), -(health["slow_segments"] or 0),
+                    ratio = health["transfer_ratio"]
+                    rank = (2 if health["stable"] else 0,
+                            -(ratio if ratio is not None else health["errors"] or 0),
+                            -(health["slow_segments"] or 0),
                             -(age if age is not None else float("inf")),
                             health["contiguous_tail_seconds"] or 0, -occupied, -slot)
                 else:
@@ -731,7 +733,7 @@ class ProfileRegistry:
                 if worker is mux.source_stream:
                     usable = not stalled or mux.has_unpublished(worker)
                 else:
-                    usable = health["fresh"] and (not stalled or mux.has_unpublished(worker))
+                    usable = health["stable"] and (not stalled or mux.has_unpublished(worker))
                 if usable:
                     tuning.reserve_bad_since = None
                     chosen = slot
@@ -746,7 +748,9 @@ class ProfileRegistry:
                         alternatives = [s for s in candidates if s != slot
                                         and tuning.reserve_retry_after.get(s, 0) <= now
                                         and candidates[s][0][0] > 0
-                                        and (candidates[s][3] is None or mux.has_unpublished(candidates[s][3]))]
+                                        and (candidates[s][3] is None or mux.has_unpublished(candidates[s][3]))
+                                        and (worker is not mux.source_stream or
+                                             (candidates[s][4] and candidates[s][4]["stable"]))]
                         if alternatives:
                             tuning.reserve_retry_after[slot] = now + RESERVE_RETRY_SECONDS
                             chosen = max(alternatives, key=lambda s: candidates[s][0])
@@ -845,7 +849,7 @@ class ProfileRegistry:
                     or worker.gateway.stop.is_set()):
                 return False
             health = FailoverMux._health(worker)
-            if not health["fresh"]:
+            if not health["fresh"] or health["pressured"]:
                 return False
             if now - mux.last_progress >= PUBLISH_STALL_SECONDS and not mux.has_unpublished(worker):
                 return False
@@ -872,29 +876,8 @@ class ProfileRegistry:
         return {}, unavailable, False
 
     def _playback_candidates(self, tuning, now):
-        candidates = tuning.candidates()
-        if not tuning.manager.owner_reserved or tuning.mux.source_slot is not None:
-            return candidates
-        home = tuning.sources.get(tuning.mux.home_slot)
-        if home is None:
-            # Local capacity is occupied by a real viewer. A free guest
-            # source was deliberately chosen for this selection.
-            return candidates
-        worker = home[1]
-        started = worker.upstream_started_at
-        if started is None:
-            # A permit is being handed over; no provider failure has occurred.
-            return [(tuning.mux.home_slot, worker)]
-        status = json.loads(worker.gateway.status())
-        failed = (status.get("manifest_failure_streak", 0) > 0
-                  or status.get("segment_failure_streak", 0) > 0
-                  or status.get("upstream_stalled"))
-        # Prefer a healthy home even if an alternate has warmed first. A
-        # source that has actually tried but not delivered within its startup
-        # budget may fail over; local permit wait time does not count.
-        if not failed and now - started < tuning.manager.startup_wait:
-            return [(tuning.mux.home_slot, worker)]
-        return candidates
+        # A warming home must not hide a ready stable reserve.
+        return tuning.candidates()
 
     def publish_failover(self, mux: FailoverMux, token: str, *, request=None, player=None) -> bytes | None:
         """Serialize CDN placement decisions across users for stable capacity.

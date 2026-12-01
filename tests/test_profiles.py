@@ -767,6 +767,23 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(manager.stream_limit_denials, 0)
         self.assertEqual(manager.warmup_timeouts, 0)
 
+    def test_allocated_home_warming_does_not_hide_stable_reserve(self):
+        for multi in (False, True):
+            with self.subTest(multi=multi):
+                tokens, managers = self.single_reserve_setup(multi)
+                self.store.update(4, "Sergey", max_streams=1)
+                self.registry.resolve(tokens[4])
+                cid = managers[4].order[0]
+                mux, sources = self.registry.failover_for(tokens[4], cid)
+                slot, reserve = next((slot, worker) for slot, worker in sources if slot != 4)
+                self.fill_cache(reserve, "fast")
+                reserve.gateway.recent_segment_ratios.extend((0.3, 0.4, 0.5))
+                self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+                self.assertEqual(mux.source_slot, slot)
+                self.fill_cache(dict(sources)[4], "home")
+                self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+                self.assertEqual(mux.source_slot, slot)
+
     def test_allocated_anonymous_retune_waits_for_own_permit_without_503(self):
         for multi in (False, True):
             with self.subTest(multi=multi):

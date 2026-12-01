@@ -18,6 +18,8 @@ WINDOW_SEGMENTS = 12
 MAX_VIRTUAL_BYTES = 64 * 1024 * 1024
 SWITCH_COOLDOWN = 18.0
 PUBLISH_STALL_SECONDS = 18.0
+QUALITY_SAMPLES = 3
+START_SPEED_MARGIN = 0.20
 SESSION_IDLE_SECONDS = 45.0
 MAX_GUESTS_PER_SOURCE = 1  # Reserve capacity for the source's owner.
 
@@ -79,9 +81,27 @@ class FailoverMux:
         ready = bool(data.get("ready"))
         # A stale cache can remain READY long after the provider has stopped.
         fresh = ready and not data.get("upstream_stalled") and age is not None and age < 20
+        samples = data.get("segment_transfer_samples")
+        ratio = data.get("segment_transfer_ratio")
+        maximum = data.get("segment_transfer_max_ratio")
+        minimum = data.get("segment_transfer_min_ratio")
+        clean = not (data.get("manifest_failure_streak") or data.get("segment_failure_streak"))
+        # A ready real Gateway has fetched at least three segments. Permit
+        # prefilled/no-error caches and older status producers for compatibility.
+        stable = fresh and clean and (
+            (samples is None or (samples == 0 and not data.get("errors")))
+            or (samples >= QUALITY_SAMPLES and maximum is not None and maximum <= 1.0))
+        buffer = data.get("effective_buffer_delay_seconds")
+        pressured = (samples is not None and samples >= QUALITY_SAMPLES
+                     and minimum is not None and minimum >= 1.0
+                     and buffer is not None and buffer <= 2 * (data.get("target_duration_seconds") or 6))
         return {
             "ready": ready,
             "fresh": fresh,
+            "stable": stable,
+            "pressured": pressured,
+            "transfer_ratio": ratio,
+            "transfer_samples": samples,
             "age_seconds": age,
             "buffer_seconds": data.get("effective_buffer_delay_seconds"),
             "contiguous_tail_seconds": data.get("contiguous_tail_seconds"),
@@ -94,23 +114,34 @@ class FailoverMux:
         }
 
     def _alternates(self, streams, usage: dict[int, int]):
-        """Prefer the viewer's own source, otherwise choose an underused backup.
-
-        A reserve already serving two TV cabins cannot attract a third,
-        even if it has more buffer or faster recent downloads.
-        """
+        """Choose stable alternatives; home breaks a speed tie."""
         eligible = [slot for slot, stream in streams.items()
                     if stream is not self.source_stream
-                    and self.source_health[slot]["fresh"]
+                    and self.source_health[slot]["stable"]
                     and (slot == self.home_slot or
                          usage.get(slot, 0) < MAX_GUESTS_PER_SOURCE)]
-        return sorted(eligible, key=lambda slot: (
-            slot == self.home_slot,
-            -usage.get(slot, 0),
-            self.source_health[slot]["buffer_seconds"] or 0,
-            -(self.source_health[slot]["age_seconds"] or 0),
-            -slot
-        ), reverse=True)
+
+        def rank(slot):
+            health = self.source_health[slot]
+            ratio = health["transfer_ratio"]
+            return (ratio is not None, -(ratio if ratio is not None else 0),
+                    -usage.get(slot, 0), health["buffer_seconds"] or 0,
+                    -(health["age_seconds"] or 0), -slot)
+
+        ordered = sorted(eligible, key=rank, reverse=True)
+        if self.home_slot in ordered:
+            home_ratio = self.source_health[self.home_slot]["transfer_ratio"]
+            fastest_ratio = self.source_health[ordered[0]]["transfer_ratio"]
+            if (home_ratio is None or fastest_ratio is None
+                    or fastest_ratio >= home_ratio * (1 - START_SPEED_MARGIN)):
+                ordered.remove(self.home_slot)
+                ordered.insert(0, self.home_slot)
+        # With no proven stable source, the initial home may still be playable.
+        # Never use this exception for switching an existing viewer.
+        if (self.source_slot is None and not ordered and self.home_slot in streams
+                and self.source_health[self.home_slot]["fresh"]):
+            ordered.append(self.home_slot)
+        return ordered
 
     def _append(self, duration: float, payload: bytes, source_slot: int, *, discontinuity: bool):
         self.history.append(VirtualSegment(self.next_sequence, duration, payload, discontinuity, source_slot))
@@ -147,7 +178,7 @@ class FailoverMux:
         """Capture an initial HLS window before the router switches the viewer."""
         gateway = stream.gateway
         with self.lock, gateway.lock:
-            if gateway.stop.is_set() or not self._health(stream)["fresh"]:
+            if gateway.stop.is_set() or not self._health(stream)["stable"]:
                 return False
             if not self.has_unpublished(stream):
                 return False
@@ -236,18 +267,19 @@ class FailoverMux:
                 self._publish_from(selected, current, now)
 
             stalled = now - self.last_progress >= PUBLISH_STALL_SECONDS
+            pressured = current is not None and self.source_health[selected]["pressured"]
             can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
             self.backup_blocker = None
-            if can_switch and (not fresh or stalled):
+            if can_switch and (not fresh or stalled or pressured):
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
-                          "PUBLISH_STALL")
+                          "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
                 for slot in self._alternates(sources, usage):
                     if self._publish_from(slot, sources[slot], now, reason=reason):
                         break
                 else:
                     self.backup_blocker = "NO_READY_BACKUP"
-            elif not can_switch and (not fresh or stalled):
+            elif not can_switch and (not fresh or stalled or pressured):
                 self.backup_blocker = "SWITCH_COOLDOWN"
 
             # A stale provider can still have minutes of playable local video.
