@@ -11,13 +11,18 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
+from collections import OrderedDict
 from weakref import WeakKeyDictionary
 
 PILOT_NAME = "vf теория большого взрыва"
 WINDOW_SEGMENTS = 12
 MAX_VIRTUAL_BYTES = 64 * 1024 * 1024
+MAX_RETIRED_BYTES = 64 * 1024 * 1024
+RETIRED_SEGMENT_SECONDS = 120.0
 SWITCH_COOLDOWN = 18.0
 PUBLISH_STALL_SECONDS = 18.0
+QUALITY_SAMPLES = 3
+START_SPEED_MARGIN = 0.20
 SESSION_IDLE_SECONDS = 45.0
 MAX_GUESTS_PER_SOURCE = 1  # Reserve capacity for the source's owner.
 
@@ -57,6 +62,10 @@ class FailoverMux:
         self.generation = secrets.token_hex(12)
         self.next_sequence = first_sequence
         self.history: list[VirtualSegment] = []
+        # The advertised window and previously issued bytes have different
+        # lifetimes. Retain the immutable bytes across CDN discontinuities.
+        self.retired: OrderedDict[int, tuple[float, VirtualSegment]] = OrderedDict()
+        self.retired_bytes = 0
         self.discontinuity_sequence = 0
         self.target_duration = 1
         self.switches = 0
@@ -78,10 +87,34 @@ class FailoverMux:
         age = data.get("seconds_since_segment_download")
         ready = bool(data.get("ready"))
         # A stale cache can remain READY long after the provider has stopped.
-        fresh = ready and not data.get("upstream_stalled") and age is not None and age < 20
+        target = data.get("target_duration_seconds") or 6
+        fresh = (ready and not data.get("upstream_stalled") and age is not None
+                 and age < max(20, 2.5 * target))
+        samples = data.get("segment_transfer_samples")
+        ratio = data.get("segment_transfer_ratio")
+        maximum = data.get("segment_transfer_max_ratio")
+        minimum = data.get("segment_transfer_min_ratio")
+        clean = not (data.get("manifest_failure_streak") or data.get("segment_failure_streak"))
+        # A ready real Gateway has fetched at least three segments. Permit
+        # prefilled/no-error caches and older status producers for compatibility.
+        stable = fresh and clean and (
+            (samples is None or (samples == 0 and not data.get("errors")))
+            or (samples >= QUALITY_SAMPLES and maximum is not None and maximum <= 1.0))
+        buffer = data.get("effective_buffer_delay_seconds")
+        pressured = (samples is not None and samples >= QUALITY_SAMPLES
+                     and minimum is not None and minimum >= 1.0
+                     and buffer is not None and buffer <= 2 * (data.get("target_duration_seconds") or 6))
         return {
             "ready": ready,
             "fresh": fresh,
+            "stable": stable,
+            "pressured": pressured,
+            "transfer_ratio": ratio,
+            "transfer_samples": samples,
+            "target_seconds": target,
+            "switch_ready": stable and (
+                samples is None or samples == 0
+                or (buffer is not None and buffer >= 2 * target)),
             "age_seconds": age,
             "buffer_seconds": data.get("effective_buffer_delay_seconds"),
             "contiguous_tail_seconds": data.get("contiguous_tail_seconds"),
@@ -94,25 +127,46 @@ class FailoverMux:
         }
 
     def _alternates(self, streams, usage: dict[int, int]):
-        """Prefer the viewer's own source, otherwise choose an underused backup.
-
-        A reserve already serving two TV cabins cannot attract a third,
-        even if it has more buffer or faster recent downloads.
-        """
+        """Choose stable alternatives; home breaks a speed tie."""
         eligible = [slot for slot, stream in streams.items()
                     if stream is not self.source_stream
-                    and self.source_health[slot]["fresh"]
+                    and self.source_health[slot]["stable"]
+                    and (self.source_slot is None or self.source_health[slot]["switch_ready"])
                     and (slot == self.home_slot or
                          usage.get(slot, 0) < MAX_GUESTS_PER_SOURCE)]
-        return sorted(eligible, key=lambda slot: (
-            slot == self.home_slot,
-            -usage.get(slot, 0),
-            self.source_health[slot]["buffer_seconds"] or 0,
-            -(self.source_health[slot]["age_seconds"] or 0),
-            -slot
-        ), reverse=True)
 
-    def _append(self, duration: float, payload: bytes, source_slot: int, *, discontinuity: bool):
+        def rank(slot):
+            health = self.source_health[slot]
+            ratio = health["transfer_ratio"]
+            return (ratio is not None, -(ratio if ratio is not None else 0),
+                    -usage.get(slot, 0), health["buffer_seconds"] or 0,
+                    -(health["age_seconds"] or 0), -slot)
+
+        ordered = sorted(eligible, key=rank, reverse=True)
+        if self.home_slot in ordered:
+            home_ratio = self.source_health[self.home_slot]["transfer_ratio"]
+            fastest_ratio = self.source_health[ordered[0]]["transfer_ratio"]
+            if (home_ratio is None or fastest_ratio is None
+                    or fastest_ratio >= home_ratio * (1 - START_SPEED_MARGIN)):
+                ordered.remove(self.home_slot)
+                ordered.insert(0, self.home_slot)
+        # With no proven stable source, the initial home may still be playable.
+        # Never use this exception for switching an existing viewer.
+        if (self.source_slot is None and not ordered and self.home_slot in streams
+                and self.source_health[self.home_slot]["fresh"]):
+            ordered.append(self.home_slot)
+        return ordered
+
+    def _prune_retired(self, now):
+        for number, (expires, entry) in list(self.retired.items()):
+            if expires <= now:
+                self.retired_bytes -= len(entry.content)
+                del self.retired[number]
+        while self.retired and self.retired_bytes > MAX_RETIRED_BYTES:
+            _, (_, entry) = self.retired.popitem(last=False)
+            self.retired_bytes -= len(entry.content)
+
+    def _append(self, duration: float, payload: bytes, source_slot: int, *, discontinuity: bool, now: float):
         self.history.append(VirtualSegment(self.next_sequence, duration, payload, discontinuity, source_slot))
         self.target_duration = max(self.target_duration, math.ceil(duration))
         self.next_sequence += 1
@@ -120,14 +174,21 @@ class FailoverMux:
                or (len(self.history) > 3 and
                    sum(len(item.content) for item in self.history) > MAX_VIRTUAL_BYTES)):
             removed = self.history.pop(0)
+            lifetime = max(RETIRED_SEGMENT_SECONDS,
+                           removed.duration + sum(item.duration for item in self.history))
+            self.retired[removed.number] = (now + lifetime, removed)
+            self.retired_bytes += len(removed.content)
             if removed.discontinuity:
                 self.discontinuity_sequence += 1
+        self._prune_retired(now)
 
     def restart_session(self, now: float):
         """Start a new viewing session without reusing stale video or sequence IDs."""
         with self.lock:
             self.discontinuity_sequence += sum(segment.discontinuity for segment in self.history)
             self.history.clear()
+            self.retired.clear()
+            self.retired_bytes = 0
             self.source_slot = None
             self.source_stream = None
             self.last_progress = 0.0
@@ -147,7 +208,7 @@ class FailoverMux:
         """Capture an initial HLS window before the router switches the viewer."""
         gateway = stream.gateway
         with self.lock, gateway.lock:
-            if gateway.stop.is_set() or not self._health(stream)["fresh"]:
+            if gateway.stop.is_set() or not self._health(stream)["stable"]:
                 return False
             if not self.has_unpublished(stream):
                 return False
@@ -176,13 +237,13 @@ class FailoverMux:
                 window = window[-3:]
             records = [(seq, duration, gateway.segment(seq)) for seq, duration in window]
 
-        if not records:
+        if not records or any(not payload for _, _, payload in records):
             return False
         boundary = switching or reset
         for seq, duration, payload in records:
             gap = last is not None and seq != last + 1
             self._append(duration, payload, slot,
-                         discontinuity=self.next_sequence > 1 and (boundary or gap))
+                         discontinuity=self.next_sequence > 1 and (boundary or gap), now=now)
             last = seq
             boundary = False
 
@@ -224,6 +285,7 @@ class FailoverMux:
                 # A stopped TV must not be served segments from the old session.
                 self.restart_session(now)
             self.last_request = now
+            self._prune_retired(now)
             self.slots_seen = sorted(sources)
             self.source_health = {slot: self._health(stream) for slot, stream in sources.items()}
             selected = self.source_slot
@@ -232,27 +294,29 @@ class FailoverMux:
                 current = None
 
             fresh = current is not None and self.source_health[selected]["fresh"]
-            if fresh:
-                self._publish_from(selected, current, now)
-
-            stalled = now - self.last_progress >= PUBLISH_STALL_SECONDS
+            # Even a temporarily stale upstream may still advance playback
+            # from its contiguous cache. Do not switch merely on stale download
+            # age while that cache is still feeding the television.
+            advanced = current is not None and self._publish_from(selected, current, now)
+            # A single slow transfer is not an outage. Wait for the
+            # published timeline to stop, accounting for long HLS segments.
+            target = self.source_health[selected]["target_seconds"] if current is not None else 0
+            stalled = now - self.last_progress >= max(PUBLISH_STALL_SECONDS, 2 * target)
+            needs_replacement = current is None or (not fresh and not advanced and stalled)
+            pressured = current is not None and self.source_health[selected]["pressured"]
             can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
             self.backup_blocker = None
-            if can_switch and (not fresh or stalled):
+            if can_switch and (needs_replacement or stalled or pressured):
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
-                          "PUBLISH_STALL")
+                          "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
                 for slot in self._alternates(sources, usage):
                     if self._publish_from(slot, sources[slot], now, reason=reason):
                         break
                 else:
                     self.backup_blocker = "NO_READY_BACKUP"
-            elif not can_switch and (not fresh or stalled):
+            elif not can_switch and (needs_replacement or stalled or pressured):
                 self.backup_blocker = "SWITCH_COOLDOWN"
-
-            # A stale provider can still have minutes of playable local video.
-            if not fresh and current is not None and current is self.source_stream:
-                self._publish_from(selected, current, now)
 
             if not self.history:
                 return None
@@ -275,7 +339,8 @@ class FailoverMux:
             for entry in self.history:
                 if entry.number == sequence:
                     return entry
-        return None
+            retired = self.retired.get(sequence)
+            return retired[1] if retired else None
 
     def segment(self, sequence: int) -> bytes | None:
         entry = self.segment_record(sequence)
@@ -298,6 +363,8 @@ class FailoverMux:
                 "seconds_since_last_probe": round(max(0.0, time.monotonic() - self.last_request), 1),
                 "virtual_segment_sequence": self.history[-1].number if self.history else None,
                 "cached_video_seconds": round(sum(segment.duration for segment in self.history), 1),
+                "retired_segment_count": len(self.retired),
+                "retired_segment_mib": round(self.retired_bytes / 1048576, 2),
                 "sources": [
                     {"cabinet": slot, **data}
                     for slot, data in sorted(self.source_health.items())

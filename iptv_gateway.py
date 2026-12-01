@@ -161,6 +161,7 @@ class Gateway:
         self.target = 6.0
         self.last_error = None
         self.slow_segments = 0
+        self.recent_segment_ratios = deque(maxlen=3)
         self.errors = 0
         # Keep sanitized failure history even after a successful manifest
         # resets last_error. Never store source URLs, keys or exception text.
@@ -275,6 +276,7 @@ class Gateway:
         now = time.time()
         with self.lock:
             self.errors += 1
+            self.recent_segment_ratios.clear()
             self.last_error = label
             self.error_breakdown[label] += 1
             self.last_upstream_failure_at = now
@@ -320,6 +322,7 @@ class Gateway:
                     # upstream URLs. The old cache is kept until validation.
                     self.cache_epoch += 1
                     self.cache.clear()
+                    self.recent_segment_ratios.clear()
                     self.total_bytes = 0
                     self.latest = None
                     self.last_published_seq = None
@@ -335,6 +338,7 @@ class Gateway:
                 if self.latest is not None and listed[-1].sequence < self.latest - 10:
                     self.cache_epoch += 1
                     self.cache.clear()
+                    self.recent_segment_ratios.clear()
                     self.total_bytes = 0
                     self.last_published_seq = None
                     self._published_start = None
@@ -386,6 +390,7 @@ class Gateway:
                     if is_slow:
                         self.slow_segments += 1
                     if segment.sequence not in self.cache:
+                        self.recent_segment_ratios.append(duration / max(segment.duration, 0.001))
                         self.last_segment_download = time.time()
                         self.cache[segment.sequence] = (segment.duration, data)
                         self.cache = OrderedDict(sorted(self.cache.items()))
@@ -652,6 +657,12 @@ class Gateway:
                         seconds_since_client_auth_failure=round(time.time()-self.last_client_auth_failure, 1) if self.last_client_auth_failure else None,
                         cached_segments=len(self.cache), cached_mib=round(self.total_bytes / 1048576, 2),
                         errors=self.errors, slow_segments=self.slow_segments,
+                         segment_transfer_samples=len(self.recent_segment_ratios),
+                         segment_transfer_ratio=(sum(self.recent_segment_ratios) / len(self.recent_segment_ratios)
+                                                 if self.recent_segment_ratios else None),
+                         segment_transfer_max_ratio=max(self.recent_segment_ratios, default=None),
+                         segment_transfer_min_ratio=min(self.recent_segment_ratios, default=None),
+                         target_duration_seconds=self.target,
                         last_error=self.last_error,
                         last_upstream_failure=self.last_upstream_failure,
                         seconds_since_last_upstream_failure=round(

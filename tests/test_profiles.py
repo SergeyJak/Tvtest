@@ -568,6 +568,7 @@ class ThreeCabinetTests(unittest.TestCase):
             pass
         home.last_segment_download -= 90
         self.registry.existing_failover(token, cid).last_switch -= 25
+        self.registry.existing_failover(token, cid).last_progress -= 30
         for _ in range(2):
             occupant.accessed -= 1
             with self.request(token, f"channel/{cid}/index.m3u8"):
@@ -639,6 +640,7 @@ class ThreeCabinetTests(unittest.TestCase):
             first.gateway.last_progress -= 90
             first.gateway.last_segment_download -= 90
         muxes[1].last_switch -= 25
+        muxes[1].last_progress -= 30
         with self.request(tokens[1], f"channel/{ids[1]}/index.m3u8") as response:
             self.assertEqual(response.status, 200)
         self.assertIn(muxes[1].source_slot, (2, 3))
@@ -658,6 +660,7 @@ class ThreeCabinetTests(unittest.TestCase):
             gw = self.registry.resolve(tokens[slot])[0].active[ids[slot]].gateway
             gw.last_segment_download -= 90
         muxes[1].last_switch -= 25
+        muxes[1].last_progress -= 30
         for _ in range(3):
             self.registry.publish_failover(muxes[1], tokens[1])
         telemetry.flush()
@@ -766,6 +769,23 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(list(manager.active), [third])
         self.assertEqual(manager.stream_limit_denials, 0)
         self.assertEqual(manager.warmup_timeouts, 0)
+
+    def test_allocated_home_warming_does_not_hide_stable_reserve(self):
+        for multi in (False, True):
+            with self.subTest(multi=multi):
+                tokens, managers = self.single_reserve_setup(multi)
+                self.store.update(4, "Sergey", max_streams=1)
+                self.registry.resolve(tokens[4])
+                cid = managers[4].order[0]
+                mux, sources = self.registry.failover_for(tokens[4], cid)
+                slot, reserve = next((slot, worker) for slot, worker in sources if slot != 4)
+                self.fill_cache(reserve, "fast")
+                reserve.gateway.recent_segment_ratios.extend((0.3, 0.4, 0.5))
+                self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+                self.assertEqual(mux.source_slot, slot)
+                self.fill_cache(dict(sources)[4], "home")
+                self.assertEqual(self.fetch_manifest(tokens[4], cid)[0], 200)
+                self.assertEqual(mux.source_slot, slot)
 
     def test_allocated_anonymous_retune_waits_for_own_permit_without_503(self):
         for multi in (False, True):
@@ -1054,6 +1074,7 @@ class ThreeCabinetTests(unittest.TestCase):
         # selected standby can be reclaimed without interrupting playback.
         borrowed.gateway.last_segment_download -= 90
         mux.last_switch -= 25
+        mux.last_progress -= 30
         self.assertEqual(self.fetch_tv_url(guest_url)[0], 200)
         self.assertEqual(mux.source_slot, 2)
         manager.startup_wait = 3
@@ -1374,6 +1395,8 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIsNotNone(tuning.reserve_bad_since)
         tuning.reserve_bad_since -= RESERVE_BAD_SECONDS + 1
         self.fill_cache(bad, "other")
+        # Historical errors do not disqualify a recovered, measured source.
+        bad.gateway.recent_segment_ratios.extend((0.3, 0.4, 0.5))
         _, workers = self.registry.failover_for(tokens[4], cid)
         self.assertEqual(set(dict(workers)), {4, 1})
         self.assertTrue(good.gateway.stop.is_set())
@@ -1421,9 +1444,24 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIs(mux.source_stream, reserve)
         self.assertIsNotNone(tuning.reserve_bad_since)
         tuning.reserve_bad_since -= 100
+        # A proven replacement may be admitted before the switch cooldown ends.
+        mux.last_switch = time.monotonic()
+        replacement = managers[other_slot].active[cid]
+        status, playlist = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        self.assertNotIn("#EXT-X-DISCONTINUITY\n", playlist)
+        self.assertIs(mux.source_stream, reserve)
+        self.assertIs(tuning.sources[other_slot][1], replacement)
+        self.assertFalse(reserve.gateway.stop.is_set())
+        status, _ = self.fetch_manifest(token, cid)
+        self.assertEqual(status, 200)
+        self.assertIs(tuning.sources[other_slot][1], replacement)
+        self.assertFalse(replacement.gateway.stop.is_set())
+        mux.last_switch -= 30
         status, playlist = self.fetch_manifest(token, cid)
         self.assertEqual(status, 200)
         self.assertIn("#EXT-X-DISCONTINUITY\n", playlist)
+        self.assertTrue(reserve.gateway.stop.is_set())
         self.assertGreater(mux.next_sequence, next_number)
         self.assertEqual(mux.source_slot, other_slot)
         segment = next(line for line in reversed(playlist.splitlines()) if line.startswith("/"))
@@ -2075,6 +2113,7 @@ class ThreeCabinetTests(unittest.TestCase):
             pass
         workers[0][1].gateway.last_segment_download -= 60
         mux.last_switch -= 30
+        mux.last_progress -= 30
         with self.request(token, route):
             pass
         admin = self.admin_state()
@@ -2157,6 +2196,7 @@ class ThreeCabinetTests(unittest.TestCase):
             candidates[0][1].gateway.last_progress -= 90
             candidates[0][1].gateway.last_segment_download -= 90
         mux.last_switch = time.monotonic() - 25
+        mux.last_progress -= 30
         with self.request(owner_token, f"channel/{cid}/index.m3u8") as response:
             next_manifest = response.read().decode()
         self.assertIn("#EXT-X-DISCONTINUITY", next_manifest)
