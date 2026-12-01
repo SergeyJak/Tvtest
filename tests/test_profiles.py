@@ -568,6 +568,7 @@ class ThreeCabinetTests(unittest.TestCase):
             pass
         home.last_segment_download -= 90
         self.registry.existing_failover(token, cid).last_switch -= 25
+        self.registry.existing_failover(token, cid).last_progress -= 30
         for _ in range(2):
             occupant.accessed -= 1
             with self.request(token, f"channel/{cid}/index.m3u8"):
@@ -639,6 +640,7 @@ class ThreeCabinetTests(unittest.TestCase):
             first.gateway.last_progress -= 90
             first.gateway.last_segment_download -= 90
         muxes[1].last_switch -= 25
+        muxes[1].last_progress -= 30
         with self.request(tokens[1], f"channel/{ids[1]}/index.m3u8") as response:
             self.assertEqual(response.status, 200)
         self.assertIn(muxes[1].source_slot, (2, 3))
@@ -658,6 +660,7 @@ class ThreeCabinetTests(unittest.TestCase):
             gw = self.registry.resolve(tokens[slot])[0].active[ids[slot]].gateway
             gw.last_segment_download -= 90
         muxes[1].last_switch -= 25
+        muxes[1].last_progress -= 30
         for _ in range(3):
             self.registry.publish_failover(muxes[1], tokens[1])
         telemetry.flush()
@@ -1071,6 +1074,7 @@ class ThreeCabinetTests(unittest.TestCase):
         # selected standby can be reclaimed without interrupting playback.
         borrowed.gateway.last_segment_download -= 90
         mux.last_switch -= 25
+        mux.last_progress -= 30
         self.assertEqual(self.fetch_tv_url(guest_url)[0], 200)
         self.assertEqual(mux.source_slot, 2)
         manager.startup_wait = 3
@@ -2094,6 +2098,7 @@ class ThreeCabinetTests(unittest.TestCase):
             pass
         workers[0][1].gateway.last_segment_download -= 60
         mux.last_switch -= 30
+        mux.last_progress -= 30
         with self.request(token, route):
             pass
         admin = self.admin_state()
@@ -2176,6 +2181,7 @@ class ThreeCabinetTests(unittest.TestCase):
             candidates[0][1].gateway.last_progress -= 90
             candidates[0][1].gateway.last_segment_download -= 90
         mux.last_switch = time.monotonic() - 25
+        mux.last_progress -= 30
         with self.request(owner_token, f"channel/{cid}/index.m3u8") as response:
             next_manifest = response.read().decode()
         self.assertIn("#EXT-X-DISCONTINUITY", next_manifest)
