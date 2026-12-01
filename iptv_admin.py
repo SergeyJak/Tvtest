@@ -226,6 +226,18 @@ class AdminState:
             return sum(int(value.get(field) or 0) for _, value in statuses)
         request_fields = ("upstream_requests_active", "upstream_requests_waiting",
                           "upstream_request_limit")
+        session_fields = ("subscription_streams_active", "subscription_stream_limit")
+        groups = {}
+        for profile, data in statuses:
+            key = data.get("subscription_group") or ("cabinet", profile["slot"])
+            groups.setdefault(key, []).append(data)
+
+        def group_total(field):
+            if any(data.get(field) is None for _, data in statuses):
+                return None
+            # A legacy sequential monitor may sample a shared gate twice;
+            # conservatively retain the larger observed load, never add it.
+            return sum(max(int(data[field]) for data in values) for values in groups.values())
         streams = []
         cabins = []
         multi_cdn = []
@@ -260,7 +272,7 @@ class AdminState:
                 "telemetry_enabled": bool(data.get("telemetry_enabled")),
                 "active_streams": len(data.get("streams") or []),
                 "max_streams": data.get("max_streams", 0),
-                **{field: data.get(field) for field in request_fields},
+                **{field: data.get(field) for field in request_fields + session_fields},
             })
             for stream in data.get("streams") or []:
                 # Gateways are trusted, but expose only labels and known metrics.
@@ -287,8 +299,7 @@ class AdminState:
             "channels": total("channels"),
             "active_streams": len(streams),
             "max_streams": total("max_streams"),
-            **{field: total(field) if all(data.get(field) is not None for _, data in statuses)
-               else None for field in request_fields},
+            **{field: group_total(field) for field in request_fields + session_fields},
             "delay_seconds": statuses[0][1].get("delay_seconds"),
             "stream_limit_denials": total("stream_limit_denials"),
             "warmup_timeouts": total("warmup_timeouts"),
@@ -416,7 +427,8 @@ class AdminState:
             "active_streams": len(active),
             "max_streams": status.get("max_streams") if status else None,
             **{field: status.get(field) if status else None for field in
-               ("upstream_request_limit", "upstream_requests_active", "upstream_requests_waiting")},
+               ("upstream_request_limit", "upstream_requests_active", "upstream_requests_waiting",
+                "subscription_stream_limit", "subscription_streams_active")},
             "delay_seconds": status.get("delay_seconds") if status else None,
             "stream_limit_denials": status.get("stream_limit_denials") if status else None,
             "warmup_timeouts": status.get("warmup_timeouts") if status else None,
