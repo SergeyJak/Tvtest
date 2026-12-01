@@ -740,27 +740,21 @@
                    profile.configured ? "Оставь пустым, чтобы сохранить текущий источник" : "https://provider.example/playlist.m3u", false, "url");
       profileField(form, "profile-" + slot + "-epg-source", "Отдельный EPG URL (необязательно)", "",
                    "Если в M3U нет XMLTV или хочешь указать другой", false, "url");
-      const limitField = element("div", "profile-field");
-      const limitId = "profile-" + slot + "-limit";
-      const limitLabel = element("label", "", "Лимит потоков Edem");
-      limitLabel.htmlFor = limitId;
-      const limitSelect = element("select", "");
-      limitSelect.id = limitId;
-      if (profile.max_streams == null) {
-        const inherited = element("option", "", "Текущий лимит" +
-          (profile.inherited_max_streams != null ? " (" + profile.inherited_max_streams + ")" : ""));
-        inherited.value = "";
-        limitSelect.append(inherited);
+      for (const [field, suffix, label, fallback] of [
+        ["max_streams", "limit", "Активные каналы подписки Edem", "По настройкам шлюза"],
+        ["max_requests", "requests", "Параллельные HTTP-запросы к Edem", "По лимиту каналов"]
+      ]) {
+        const container = element("div", "profile-field");
+        const select = element("select", "");
+        select.id = "profile-" + slot + "-" + suffix;
+        const caption = element("label", "", label);
+        caption.htmlFor = select.id;
+        if (profile[field] == null) select.add(new Option(fallback, ""));
+        [1, 2].forEach(value => select.add(new Option(String(value), String(value))));
+        select.value = String(profile[field] ?? "");
+        container.append(caption, select);
+        form.append(container);
       }
-      [1, 2].forEach(value => {
-        const option = element("option", "", value + (value === 1 ? " поток" : " потока"));
-        option.value = String(value);
-        limitSelect.append(option);
-      });
-      limitSelect.value = profile.max_streams == null ? "" : String(profile.max_streams);
-      limitField.append(limitLabel, limitSelect,
-        element("p", "profile-limit-note", "Ограничивает активные каналы и HTTP-запросы подписки. Для общих ключей применяется наименьший лимит среди кабинетов."));
-      form.append(limitField);
       const save = element("button", "primary-btn profile-save-btn", "Сохранить кабинет ↗");
       save.type = "submit";
       form.append(save);
@@ -817,6 +811,8 @@
     const body = {name};
     const limit = $("profile-" + slot + "-limit").value;
     if (limit) body.max_streams = Number(limit);
+    const requests = $("profile-" + slot + "-requests").value;
+    if (requests) body.max_requests = Number(requests);
     if (source) body.m3u_url = source;
     if (epg) body.epg_url = epg;
     button.disabled = true;

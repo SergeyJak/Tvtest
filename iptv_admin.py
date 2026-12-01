@@ -469,7 +469,7 @@ class AdminState:
     def update_profile(self, slot: int, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ProfileError("Некорректные данные")
-        if set(payload) - {"name", "m3u_url", "epg_url", "max_streams"}:
+        if set(payload) - {"name", "m3u_url", "epg_url", "max_streams", "max_requests"}:
             raise ProfileError("Неизвестные параметры")
         name = payload.get("name")
         playlist = payload.get("m3u_url")
@@ -477,7 +477,10 @@ class AdminState:
         limit = payload.get("max_streams")
         if "max_streams" in payload and (type(limit) is not int or limit not in (1, 2)):
             raise ProfileError("Допустимый лимит: 1 или 2 потока")
-        row, changed = self.profiles.update(slot, name, playlist, epg, max_streams=limit)
+        requests = payload.get("max_requests")
+        if "max_requests" in payload and (type(requests) is not int or requests not in (1, 2)):
+            raise ProfileError("Допустимый лимит: 1 или 2 HTTP-запроса")
+        row, changed = self.profiles.update(slot, name, playlist, epg, max_streams=limit, max_requests=requests)
         if changed:
             from iptv_profile_jobs import start_generation
             start_generation(self.profiles, slot)

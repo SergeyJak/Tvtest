@@ -553,6 +553,43 @@ class SubscriptionAdmissionTests(unittest.TestCase):
 
 
 class MultiChannelStartupTests(unittest.TestCase):
+    def test_switch_preserves_viewers_when_over_subscription_limit(self):
+        channels = multi.channels_from_entries([(n, "", "http://example.test/" + n) for n in "ABC"])
+        slots = multi.UpstreamSlots(2)
+        manager = multi.MultiGateway(channels, Path("unused"), max_streams=2, session_slots=slots)
+        self.addCleanup(manager.close)
+        with patch.object(multi.Gateway, "run", lambda gw: gw.stop.wait(5)):
+            first, second = [manager.start(ch.id) for ch in channels[:2]]
+            slots.resize(1)
+            self.assertIsNone(manager.start(channels[2].id, superseded=first, protected={second}))
+            self.assertFalse(first.gateway.stop.is_set())
+            self.assertFalse(second.gateway.stop.is_set())
+            self.assertIs(manager.active[channels[0].id], first)
+
+    def test_switch_reserves_permit_until_old_read_finishes(self):
+        channels = multi.channels_from_entries([(n, "", "http://example.test/" + n) for n in "AB"])
+        slots = multi.UpstreamSlots(1)
+        manager = multi.MultiGateway(channels, Path("unused"), max_streams=2, session_slots=slots)
+        self.addCleanup(manager.close)
+        entered, finish, switched = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+        def run(gateway):
+            if gateway._url == channels[0].url:
+                entered.set()
+                finish.wait(5)
+            else:
+                switched.set()
+                gateway.stop.wait(5)
+        with patch.object(multi.Gateway, "run", run):
+            first = manager.start(channels[0].id)
+            self.assertTrue(entered.wait(2))
+            second = manager.start(channels[1].id, superseded=first)
+            self.assertIsNotNone(second)
+            self.assertFalse(switched.wait(0.35))
+            self.assertFalse(slots.acquire(timeout=0))
+            finish.set()
+            self.assertTrue(switched.wait(2))
+
     def test_saved_stream_limit_bounds_prewarm_and_keeps_first_alias(self):
         from iptv_profiles import ProfileStore
         with TemporaryDirectory() as directory:

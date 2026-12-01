@@ -264,13 +264,14 @@ class ProfileRegistry:
             groups.setdefault(key, []).append((row, limit))
             capacities[slot] = (max(default, limit), key)
         for key, members in groups.items():
-            configured = [limit for row, limit in members if self.store.configured(row)]
-            limit = min(configured or [limit for _, limit in members])
+            configured = [(row, limit) for row, limit in members if self.store.configured(row)] or members
+            limit = min(streams for _, streams in configured)
+            requests = min(row.get("max_requests", streams) for row, streams in configured)
             if key not in self.upstream_slots:
-                self.upstream_slots[key] = UpstreamSlots(limit)
+                self.upstream_slots[key] = UpstreamSlots(requests)
                 self.session_slots[key] = UpstreamSlots(limit)
             else:
-                self.upstream_slots[key].resize(limit)
+                self.upstream_slots[key].resize(requests)
                 self.session_slots[key].resize(limit)
         self.capacities = {
             slot: (workers, self.upstream_slots[key], self.session_slots[key])

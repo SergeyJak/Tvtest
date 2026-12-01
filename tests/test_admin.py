@@ -579,10 +579,11 @@ class AdminTests(unittest.TestCase):
                     self.request("/admin/api/profiles/5", data=payload, json_body=True)
                 self.assertEqual(err.exception.code, 400)
             self.assertEqual(self.state.profiles.all(), previous)
-            payload = json.dumps({"name": "Fifth", "max_streams": 2}).encode()
+            payload = json.dumps({"name": "Fifth", "max_streams": 2, "max_requests": 1}).encode()
             with self.request("/admin/api/profiles/5", data=payload, json_body=True) as response:
                 rows = json.load(response)["profiles"]
             self.assertEqual(rows[4]["max_streams"], 2)
+            self.assertEqual(rows[4]["max_requests"], 1)
             self.assertEqual(self.state.profiles.all()[:4], previous[:4])
             self.assertEqual(self.state.profiles.get(5)["token"], previous[4]["token"])
             self.assertEqual(self.state.profiles.get(5)["revision"], previous[4]["revision"])

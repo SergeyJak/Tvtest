@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.parse
 import weakref
+from contextlib import nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -146,7 +147,7 @@ class UpstreamSlots:
 
 class ActiveStream:
     def __init__(self, channel: Channel, gateway: Gateway,
-                 pinned: bool = False, standby: bool = False, session_slots=None):
+                 pinned: bool = False, standby: bool = False, session_slots=None, wait_for=None):
         self.channel = channel
         self.delivery_generation = str(time.monotonic_ns())
         self.gateway = gateway
@@ -154,12 +155,22 @@ class ActiveStream:
         self.standby = standby
         self.accessed = time.monotonic()
         self.pending_requests = 0
+        self.finished = threading.Event()
+        self.owns_session = session_slots is not None
+
         def run():
             try:
-                gateway.run()
+                if wait_for is not None:
+                    wait_for.wait()
+                if not gateway.stop.is_set():
+                    gateway.run()
             finally:
                 if session_slots is not None:
-                    session_slots.release()
+                    with session_slots.condition:
+                        if self.owns_session:
+                            session_slots.release()
+                            self.owns_session = False
+                self.finished.set()
         self.worker = threading.Thread(target=run, daemon=True)
         self.worker.start()
 
@@ -222,7 +233,7 @@ class MultiGateway:
         # identical channels watched through separate subscription cabinets.
         return cid if self.profile_slot == 1 else f"p{self.profile_slot}:{cid}"
 
-    def _new_stream(self, channel: Channel, pinned: bool, standby: bool = False) -> ActiveStream:
+    def _new_stream(self, channel: Channel, pinned: bool, standby: bool = False, wait_for=None) -> ActiveStream:
         def refresh() -> str:
             text = private_playlist_text(self.path, self.private_url, self.timeout)
             updated = next((c for c in channels_from_text(text)
@@ -246,7 +257,7 @@ class MultiGateway:
                           on_event=record_event if self.telemetry else None)
         # The callback belongs to the gateway; a strong reference would retain its cache.
         gateway_ref = weakref.ref(gateway)
-        return ActiveStream(channel, gateway, pinned, standby, self.session_slots)
+        return ActiveStream(channel, gateway, pinned, standby, self.session_slots, wait_for)
 
     def start(self, cid: str, *, pinned: bool = False, standby: bool = False,
               denial: dict | None = None, superseded=None, protected=(),
@@ -268,58 +279,46 @@ class MultiGateway:
                     stream.standby = False  # Real viewers take precedence.
                 return stream
             self.sweep_locked()
-            def at_capacity():
-                if len(self.active) >= self.max_streams:
-                    return True
-                if self.session_slots is None:
-                    return False
-                status = self.session_slots.snapshot()
-                return status["upstream_requests_active"] >= status["upstream_request_limit"]
+            slots = self.session_slots
+            with slots.condition if slots is not None else nullcontext():
+                if len(self.active) > self.max_streams or (slots and slots.in_use > slots.limit):
+                    self.record_capacity_denial(denial, count=count_denial)
+                    return None
+                full = len(self.active) >= self.max_streams or (slots and slots.in_use >= slots.limit)
+                old = None
+                if full and not standby:
+                    idle = [item for item in self.active.values()
+                            if item.standby and not item.pinned and not item.pending_requests]
+                    if not idle:
+                        now = time.monotonic()
+                        idle = [item for item in self.active.values()
+                                if not item.pinned and item not in protected
+                                and (item is superseded or (not item.pending_requests and
+                                     (self.prefer_owner_tuning or now - item.accessed >= self.switch_grace)))]
+                    old = min(idle, key=lambda item: item.accessed, default=None)
+                if old is None and full:
+                    self.record_capacity_denial(denial, count=count_denial)
+                    return None
 
-            reclaimed = False
-            if at_capacity() and not standby:
-                # The cabinet owner can reclaim a standby even while a guest
-                # uses it. The guest mux keeps published segments and can
-                # select another source on its next manifest request.
-                disposable = [(sid, item) for sid, item in self.active.items()
-                              if item.standby and not item.pinned and item.pending_requests == 0]
-                if disposable:
-                    sid, old = min(disposable, key=lambda row: row[1].accessed)
+                # Transfer the old reservation atomically. The successor may read
+                # only after the previous worker finishes its last provider read.
+                transfer = old is not None and old.owns_session
+                if slots and not transfer and not slots.acquire(timeout=0):
+                    self.record_capacity_denial(denial, count=count_denial)
+                    return None
+                try:
+                    stream = self._new_stream(self.channels[cid], pinned, standby,
+                                              old.finished if transfer else None)
+                except BaseException:
+                    if slots and not transfer:
+                        slots.release()
+                    raise
+                if old is not None:
+                    old.owns_session = False
                     old.close()
-                    del self.active[sid]
-                    reclaimed = True
-            if at_capacity() and not standby and not reclaimed:
-                # Only real viewers may reclaim idle sessions. A CDN mirror
-                # must never displace another cabin's selected channel.
-                # A channel-switching TV may keep two stopped channels in
-                # cache; reclaim only genuinely idle, unpinned sessions.
-                # Only the same player's superseded warmup may be interrupted.
-                now = time.monotonic()
-                stale = [(sid, item) for sid, item in self.active.items()
-                         if not item.pinned and item not in protected
-                         and (item is superseded or (item.pending_requests == 0 and
-                              (self.prefer_owner_tuning or now - item.accessed >= self.switch_grace)))]
-                if stale:
-                    oldest_id, oldest = min(stale, key=lambda row: row[1].accessed)
-                    oldest.close()
-                    del self.active[oldest_id]
-                    self.recycled_idle_streams += 1
-                    reclaimed = True
-            if len(self.active) >= self.max_streams:
-                self.record_capacity_denial(denial, count=count_denial)
-                return None
-            # Keep the permit until the worker really exits, including an
-            # in-flight provider read after close(). Never evict another cabinet.
-            if self.session_slots is not None and not self.session_slots.acquire(
-                    timeout=0.25 if reclaimed else 0):
-                self.record_capacity_denial(denial, count=count_denial)
-                return None
-            try:
-                stream = self._new_stream(self.channels[cid], pinned, standby)
-            except BaseException:
-                if self.session_slots is not None:
-                    self.session_slots.release()
-                raise
+                    del self.active[old.channel.id]
+                    if not old.standby:
+                        self.recycled_idle_streams += 1
             self.active[cid] = stream
             return stream
 
