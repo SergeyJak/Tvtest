@@ -1438,24 +1438,82 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(self.fetch_manifest(tokens[5], cid)[0], 200)
         self.assertEqual(mux.source_slot, 5)
         self.assertEqual(managers[5].telemetry_channel_id(cid), "p5:" + cid)
-        self.assertIsNotNone(managers[5].start(managers[5].order[1], standby=True))
+        self.assertIsNone(managers[5].start(managers[5].order[1], standby=True))
         self.assertFalse(dict(workers)[5].gateway.stop.is_set())
 
-    def test_two_primary_tvs_keep_their_manifests_with_one_edem_request_slot(self):
+    def test_live_limit_reduction_keeps_both_existing_primary_tvs(self):
         tokens, managers = self.single_reserve_setup(True)
         token, manager = tokens[1], managers[1]
         first, second = manager.order
-        self.store.update(1, self.store.get(1)["name"], max_streams=1)
+        self.store.update(1, self.store.get(1)["name"], max_streams=2)
         self.registry.resolve(token)
-        self.assertEqual(manager.upstream_slots.limit, 1)
+        self.assertEqual(manager.session_slots.limit, 2)
         for channel, device in ((first, "tv1"), (second, "tv2")):
             self.fill_cache(manager.start(channel), device)
             self.assertEqual(self.fetch_manifest(token, channel, device)[0], 200)
-        self.store.update(1, self.store.get(1)["name"], max_streams=2)
+        self.store.update(1, self.store.get(1)["name"], max_streams=1)
         self.registry.resolve(token)
+        self.assertEqual(manager.session_slots.limit, 1)
         for channel, device in ((first, "tv1"), (second, "tv2")):
             self.assertIn((1, channel), self.registry.tunings)
             self.assertEqual(self.fetch_manifest(token, channel, device)[0], 200)
+
+    def test_identical_source_urls_share_subscription_permits(self):
+        with patch("iptv_profiles.download_playlist", return_value=PLAYLIST):
+            first, _ = self.store.update(2, "TV 2", "https://provider.example/shared", max_streams=2)
+            second, _ = self.store.update(3, "TV 3", "https://provider.example/shared", max_streams=1)
+        one = self.registry.resolve(first["token"])[0]
+        two = self.registry.resolve(second["token"])[0]
+        self.assertIs(one.upstream_slots, two.upstream_slots)
+        self.assertIs(one.session_slots, two.session_slots)
+        self.assertEqual(one.session_slots.limit, 1)
+        worker = one.start(one.order[0])
+        self.assertIsNotNone(worker)
+        self.assertIsNone(two.start(two.order[1], standby=True))
+        self.assertIsNone(two.start(two.order[1]))
+        self.assertFalse(worker.gateway.stop.is_set())
+        self.assertIsNone(one.start(one.order[1], standby=True))
+        self.assertEqual(json.loads(one.status(include_standby=True))["subscription_streams_active"], 1)
+        self.assertNotIn("subscription_group", json.loads(one.status()))
+        status = self.admin_state().gateway_status()
+        self.assertEqual(status["subscription_stream_limit"], 3)  # legacy 2 + shared 1
+        self.assertEqual(status["subscription_streams_active"], 1)
+        self.assertEqual(status["upstream_request_limit"], 3)
+        worker.close()
+        worker.worker.join(timeout=2)
+        self.assertFalse(worker.worker.is_alive())
+        self.assertIsNotNone(two.start(two.order[1]))
+
+    def check_explicit_subscription_aliases(self, multi):
+        from iptv_profiles import atomic_private_write
+        atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
+        tokens, managers = self.single_reserve_setup(multi)
+        self.store.update(1, self.store.get(1)["name"], max_streams=1)
+        self.store.update(4, self.store.get(4)["name"], max_streams=2)
+        self.registry.resolve(tokens[1])
+        owner, alias = managers[1], managers[4]
+        self.assertIs(owner.session_slots, alias.session_slots)
+        self.assertIs(owner.upstream_slots, alias.upstream_slots)
+        self.assertIsNot(owner.session_slots, managers[2].session_slots)
+        self.assertEqual(owner.session_slots.limit, 1)
+        cid = owner.order[0]
+        worker = owner.start(cid)
+        self.assertIsNotNone(worker)
+        self.assertIsNone(alias.start(alias.order[1]))
+        self.assertFalse(worker.gateway.stop.is_set())
+        reserves, unavailable = self.registry._single_reserve(1, owner, owner.channels[cid])
+        self.assertNotIn(4, reserves)
+        self.assertEqual(unavailable[4]["state"], "SAME_SUBSCRIPTION")
+        self.assertTrue(reserves)
+        worker.close()
+        worker.worker.join(timeout=2)
+        self.assertIsNotNone(alias.start(alias.order[1]))
+
+    def test_explicit_alias_group_default_registry(self):
+        self.check_explicit_subscription_aliases(False)
+
+    def test_explicit_alias_group_multi_output_registry(self):
+        self.check_explicit_subscription_aliases(True)
 
     def test_capacity_change_does_not_replace_manager_or_existing_worker(self):
         token = self.configure_backup(4)
@@ -1468,7 +1526,7 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIs(self.registry.resolve(token)[0], manager)
         self.assertIs(manager.active[first], worker)
         self.assertEqual(manager.upstream_slots.limit, 2)
-        self.assertIsNone(manager.start(second, standby=True))
+        self.assertIsNotNone(manager.start(second, standby=True))
         self.store.update(4, "Sergey", max_streams=1)
         self.assertIs(self.registry.resolve(token)[0], manager)
         self.assertEqual(manager.upstream_slots.limit, 1)
@@ -1482,7 +1540,7 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIs(self.registry.resolve(token)[0], self.base_manager)
         self.assertEqual(self.base_manager.upstream_slots.limit, 1)
         self.assertFalse(worker.gateway.stop.is_set())
-        self.assertIsNotNone(self.base_manager.start(self.base_manager.order[1], standby=True))
+        self.assertIsNone(self.base_manager.start(self.base_manager.order[1], standby=True))
 
     def test_uniform_capacity_two_streams_in_every_cabinet(self):
         (self.store.directory / "two-streams-per-cabinet.enabled").touch()
