@@ -388,6 +388,52 @@ class ProfileRegistry:
                 return matches[0].id
         return None
 
+    def start_home(self, manager, cid, *, denial=None, superseded=None,
+                   protected=(), count_denial=True):
+        """Give an owner priority over unused reserves of the same subscription.
+
+        Registry lock serializes tuning decisions; manager locks keep cleanup
+        and native requests from changing either worker during the handoff.
+        An actively selected guest or an owner's worker is never a donor.
+        """
+        with self.lock:
+            worker = manager.start(cid, denial=denial, superseded=superseded,
+                                   protected=protected, count_denial=False)
+            if worker is not None:
+                return worker
+            slots = manager.session_slots
+            if slots is not None:
+                selected = {t.mux.source_stream for t in self.tunings.values()}
+                for donor, _, _ in self.routes.values():
+                    if donor is manager or donor.session_slots is not slots:
+                        continue
+                    with donor.lock, manager.lock:
+                        if len(manager.active) >= manager.max_streams:
+                            break
+                        candidates = sorted(
+                            (item for item in donor.active.values()
+                             if item.standby and not item.pinned
+                             and not item.pending_requests and item not in selected),
+                            key=lambda item: item.accessed)
+                        for candidate in candidates:
+                            worker = manager.start(
+                                cid, denial=denial, superseded=superseded,
+                                protected=protected, count_denial=False,
+                                external_reserve=(donor, candidate))
+                            if worker is None:
+                                continue
+                            if candidate.gateway.stop.is_set():
+                                for tuning in self.tunings.values():
+                                    for slot, pair in list(tuning.sources.items()):
+                                        if pair == (donor, candidate):
+                                            del tuning.sources[slot]
+                                            tuning.unavailable[slot] = {"state": "STREAM_LIMIT"}
+                            if denial is not None:
+                                denial.clear()
+                            return worker
+            manager.record_capacity_denial(denial, count=count_denial)
+            return None
+
     def _release_unused(self, reserves):
         for manager, worker in reserves:
             if any((manager, worker) in tuning.sources.values() for tuning in self.tunings.values()):
@@ -501,11 +547,8 @@ class ProfileRegistry:
                 if retuning and isinstance(player, str) and player in tuning.players and home in tuning.sources:
                     superseded = tuning.sources[home][1]
                 protected = self._selected_guest_workers(home)
-            worker = manager.start(cid, denial=denial, superseded=superseded,
-                                   protected=protected, count_denial=False)
-            if worker is None and not dedicated:
-                manager.record_capacity_denial(None)
-                return None, []
+            worker = self.start_home(manager, cid, denial=denial, superseded=superseded,
+                                     protected=protected, count_denial=False)
             # A new selection can bypass a busy home source with an already
             # playable reserve. Keep the existing tuning if there is none.
             require_ready = worker is None and (tuning is None or retuning or not tuning.mux.history)
