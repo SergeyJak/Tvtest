@@ -111,6 +111,8 @@ class MultiCdnTests(unittest.TestCase):
         self.assertEqual(mux.history[-1].content, b"buffered")
         self.assertEqual(mux.switches, 0)
         mux.playlist("tv", sources, now=126)
+        self.assertEqual(mux.source_slot, 1)
+        mux.playlist("tv", sources, now=140)
         self.assertEqual(mux.source_slot, 2)
 
     def test_slow_source_with_enough_buffer_does_not_switch(self):
@@ -321,8 +323,65 @@ class MultiCdnTests(unittest.TestCase):
         self.assertEqual(mux.discontinuity_sequence, 1)
         self.assertIn("#EXT-X-DISCONTINUITY-SEQUENCE:1", text)
         self.assertNotIn("#EXT-X-DISCONTINUITY\n", text)
-        self.assertIsNone(mux.segment(1))
+        # Removal from the advertised window does not invalidate issued URLs.
+        self.assertEqual(mux.segment(1), b"A-100")
         self.assertLessEqual(len(mux.history), 12)
+
+    def test_switch_retains_segments_under_window_byte_pressure(self):
+        mux = FailoverMux()
+        a, b = FakeStream("A"), FakeStream("B")
+        sources = [(1, a), (2, b)]
+        # Reproduce eviction immediately after a source switch without
+        # allocating tens of megabytes in the unit test.
+        with patch("iptv_cdn_failover.MAX_VIRTUAL_BYTES", 18):
+            mux.playlist("tv", sources, now=100)
+            old = {entry.number: entry.content for entry in mux.history}
+            a.gateway.fresh = False
+            manifest = mux.playlist("tv", sources, now=125)
+            self.assertEqual(mux.source_slot, 2)
+            self.assertIn(b"#EXT-X-MEDIA-SEQUENCE:4", manifest)
+            for number, content in old.items():
+                self.assertEqual(mux.segment(number), content)
+            self.assertGreater(mux.retired_bytes, 0)
+            # Continue polling, then expire old retired bytes independently.
+            for now in range(135, 266, 10):
+                seq = 103 + (now - 135) // 10
+                b.gateway.segments.append((seq, 6.0))
+                b.gateway.payload[seq] = f"B-{seq}".encode()
+                mux.playlist("tv", sources, now=now)
+            self.assertIsNone(mux.segment(1))
+
+    def test_retired_cache_has_independent_byte_limit(self):
+        mux = FailoverMux()
+        a, b = FakeStream("A"), FakeStream("B")
+        sources = [(1, a), (2, b)]
+        with patch("iptv_cdn_failover.MAX_VIRTUAL_BYTES", 18), \
+             patch("iptv_cdn_failover.MAX_RETIRED_BYTES", 10):
+            mux.playlist("tv", sources, now=100)
+            a.gateway.fresh = False
+            mux.playlist("tv", sources, now=125)
+            self.assertLessEqual(mux.retired_bytes, 10)
+            self.assertEqual(mux.segment(3), b"A-102")
+            self.assertIsNone(mux.segment(1))
+            self.assertEqual(mux.segment(4), b"B-100")
+            mux.restart_session(130)
+            self.assertEqual(mux.retired_bytes, 0)
+            self.assertIsNone(mux.segment(3))
+
+    def test_long_segments_and_low_reserve_buffer_do_not_trigger_bounce(self):
+        mux = FailoverMux()
+        a, b = FakeStream("A"), FakeStream("B")
+        sources = [(1, a), (2, b)]
+        self.quality(a)
+        self.quality(b)
+        mux.playlist("tv", sources, now=100)
+        self.quality(a, ratios=(1.3, 1.4, 1.5), buffer=6)
+        self.quality(b, ratios=(0.3, 0.4, 0.5), buffer=6)
+        mux.playlist("tv", sources, now=125)
+        self.assertEqual(mux.source_slot, 1)
+        self.quality(b, ratios=(0.3, 0.4, 0.5), buffer=24)
+        mux.playlist("tv", sources, now=130)
+        self.assertEqual(mux.source_slot, 2)
 
     def test_ready_downloader_but_frozen_tv_playlist_uses_healthy_backup(self):
         """CDN still fetches new fragments while published TV HLS is stuck."""

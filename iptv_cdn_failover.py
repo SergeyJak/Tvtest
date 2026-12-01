@@ -11,11 +11,14 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
+from collections import OrderedDict
 from weakref import WeakKeyDictionary
 
 PILOT_NAME = "vf теория большого взрыва"
 WINDOW_SEGMENTS = 12
 MAX_VIRTUAL_BYTES = 64 * 1024 * 1024
+MAX_RETIRED_BYTES = 64 * 1024 * 1024
+RETIRED_SEGMENT_SECONDS = 120.0
 SWITCH_COOLDOWN = 18.0
 PUBLISH_STALL_SECONDS = 18.0
 QUALITY_SAMPLES = 3
@@ -59,6 +62,10 @@ class FailoverMux:
         self.generation = secrets.token_hex(12)
         self.next_sequence = first_sequence
         self.history: list[VirtualSegment] = []
+        # The advertised window and previously issued bytes have different
+        # lifetimes. Retain the immutable bytes across CDN discontinuities.
+        self.retired: OrderedDict[int, tuple[float, VirtualSegment]] = OrderedDict()
+        self.retired_bytes = 0
         self.discontinuity_sequence = 0
         self.target_duration = 1
         self.switches = 0
@@ -80,7 +87,9 @@ class FailoverMux:
         age = data.get("seconds_since_segment_download")
         ready = bool(data.get("ready"))
         # A stale cache can remain READY long after the provider has stopped.
-        fresh = ready and not data.get("upstream_stalled") and age is not None and age < 20
+        target = data.get("target_duration_seconds") or 6
+        fresh = (ready and not data.get("upstream_stalled") and age is not None
+                 and age < max(20, 2.5 * target))
         samples = data.get("segment_transfer_samples")
         ratio = data.get("segment_transfer_ratio")
         maximum = data.get("segment_transfer_max_ratio")
@@ -102,6 +111,10 @@ class FailoverMux:
             "pressured": pressured,
             "transfer_ratio": ratio,
             "transfer_samples": samples,
+            "target_seconds": target,
+            "switch_ready": stable and (
+                samples is None or samples == 0
+                or (buffer is not None and buffer >= 2 * target)),
             "age_seconds": age,
             "buffer_seconds": data.get("effective_buffer_delay_seconds"),
             "contiguous_tail_seconds": data.get("contiguous_tail_seconds"),
@@ -118,6 +131,7 @@ class FailoverMux:
         eligible = [slot for slot, stream in streams.items()
                     if stream is not self.source_stream
                     and self.source_health[slot]["stable"]
+                    and (self.source_slot is None or self.source_health[slot]["switch_ready"])
                     and (slot == self.home_slot or
                          usage.get(slot, 0) < MAX_GUESTS_PER_SOURCE)]
 
@@ -143,7 +157,16 @@ class FailoverMux:
             ordered.append(self.home_slot)
         return ordered
 
-    def _append(self, duration: float, payload: bytes, source_slot: int, *, discontinuity: bool):
+    def _prune_retired(self, now):
+        for number, (expires, entry) in list(self.retired.items()):
+            if expires <= now:
+                self.retired_bytes -= len(entry.content)
+                del self.retired[number]
+        while self.retired and self.retired_bytes > MAX_RETIRED_BYTES:
+            _, (_, entry) = self.retired.popitem(last=False)
+            self.retired_bytes -= len(entry.content)
+
+    def _append(self, duration: float, payload: bytes, source_slot: int, *, discontinuity: bool, now: float):
         self.history.append(VirtualSegment(self.next_sequence, duration, payload, discontinuity, source_slot))
         self.target_duration = max(self.target_duration, math.ceil(duration))
         self.next_sequence += 1
@@ -151,14 +174,21 @@ class FailoverMux:
                or (len(self.history) > 3 and
                    sum(len(item.content) for item in self.history) > MAX_VIRTUAL_BYTES)):
             removed = self.history.pop(0)
+            lifetime = max(RETIRED_SEGMENT_SECONDS,
+                           removed.duration + sum(item.duration for item in self.history))
+            self.retired[removed.number] = (now + lifetime, removed)
+            self.retired_bytes += len(removed.content)
             if removed.discontinuity:
                 self.discontinuity_sequence += 1
+        self._prune_retired(now)
 
     def restart_session(self, now: float):
         """Start a new viewing session without reusing stale video or sequence IDs."""
         with self.lock:
             self.discontinuity_sequence += sum(segment.discontinuity for segment in self.history)
             self.history.clear()
+            self.retired.clear()
+            self.retired_bytes = 0
             self.source_slot = None
             self.source_stream = None
             self.last_progress = 0.0
@@ -207,13 +237,13 @@ class FailoverMux:
                 window = window[-3:]
             records = [(seq, duration, gateway.segment(seq)) for seq, duration in window]
 
-        if not records:
+        if not records or any(not payload for _, _, payload in records):
             return False
         boundary = switching or reset
         for seq, duration, payload in records:
             gap = last is not None and seq != last + 1
             self._append(duration, payload, slot,
-                         discontinuity=self.next_sequence > 1 and (boundary or gap))
+                         discontinuity=self.next_sequence > 1 and (boundary or gap), now=now)
             last = seq
             boundary = False
 
@@ -255,6 +285,7 @@ class FailoverMux:
                 # A stopped TV must not be served segments from the old session.
                 self.restart_session(now)
             self.last_request = now
+            self._prune_retired(now)
             self.slots_seen = sorted(sources)
             self.source_health = {slot: self._health(stream) for slot, stream in sources.items()}
             selected = self.source_slot
@@ -267,9 +298,11 @@ class FailoverMux:
             # from its contiguous cache. Do not switch merely on stale download
             # age while that cache is still feeding the television.
             advanced = current is not None and self._publish_from(selected, current, now)
-            needs_replacement = not fresh and not advanced
-
-            stalled = now - self.last_progress >= PUBLISH_STALL_SECONDS
+            # A single slow transfer is not an outage. Wait for the
+            # published timeline to stop, accounting for long HLS segments.
+            target = self.source_health[selected]["target_seconds"] if current is not None else 0
+            stalled = now - self.last_progress >= max(PUBLISH_STALL_SECONDS, 2 * target)
+            needs_replacement = current is None or (not fresh and not advanced and stalled)
             pressured = current is not None and self.source_health[selected]["pressured"]
             can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
             self.backup_blocker = None
@@ -306,7 +339,8 @@ class FailoverMux:
             for entry in self.history:
                 if entry.number == sequence:
                     return entry
-        return None
+            retired = self.retired.get(sequence)
+            return retired[1] if retired else None
 
     def segment(self, sequence: int) -> bytes | None:
         entry = self.segment_record(sequence)
@@ -329,6 +363,8 @@ class FailoverMux:
                 "seconds_since_last_probe": round(max(0.0, time.monotonic() - self.last_request), 1),
                 "virtual_segment_sequence": self.history[-1].number if self.history else None,
                 "cached_video_seconds": round(sum(segment.duration for segment in self.history), 1),
+                "retired_segment_count": len(self.retired),
+                "retired_segment_mib": round(self.retired_bytes / 1048576, 2),
                 "sources": [
                     {"cabinet": slot, **data}
                     for slot, data in sorted(self.source_health.items())

@@ -113,3 +113,7 @@ The admin monitor shows actual active subscription workers separately from concu
 Before downgrading to a four-cabinet revision restore a compatible private profile configuration, preserving any subsequent user changes separately.
 
 This is conservative local admission, not a guarantee of how Edem counts devices or retains ended sessions. Verify actual subscription entitlements and test concurrent playback on real TVs before rollout. [Provider FAQ](https://iedem.tv/support/faq)
+
+### Virtual HLS continuity
+
+Previously issued segments that roll out of the manifest remain in a separate per-timeline retired cache for at least 120 seconds (subject to its independent 64 MiB cap), including during CDN switches. Idle session reset clears retired bytes and never reuses sequence numbers. Actual failover to a measured reserve requires two target segment durations of contiguous buffer headroom; a long segment does not by itself imply an outage. No timestamp alignment between independent providers is guaranteed. Memory use is bounded per timeline, not a global memory budget.
