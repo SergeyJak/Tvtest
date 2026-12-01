@@ -18,6 +18,7 @@ from email.utils import formatdate, parsedate_to_datetime
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.parse
@@ -99,6 +100,7 @@ class UpstreamSlots:
         self.in_use = 0
         self.condition = threading.Condition()
         self.waiters = []
+        self.group_id = secrets.token_hex(8)
 
     def acquire(self, timeout=None, *, stop=None):
         # A worker filling its initial cache must yield to other channels
@@ -144,7 +146,7 @@ class UpstreamSlots:
 
 class ActiveStream:
     def __init__(self, channel: Channel, gateway: Gateway,
-                 pinned: bool = False, standby: bool = False):
+                 pinned: bool = False, standby: bool = False, session_slots=None):
         self.channel = channel
         self.delivery_generation = str(time.monotonic_ns())
         self.gateway = gateway
@@ -152,7 +154,13 @@ class ActiveStream:
         self.standby = standby
         self.accessed = time.monotonic()
         self.pending_requests = 0
-        self.worker = threading.Thread(target=gateway.run, daemon=True)
+        def run():
+            try:
+                gateway.run()
+            finally:
+                if session_slots is not None:
+                    session_slots.release()
+        self.worker = threading.Thread(target=run, daemon=True)
         self.worker.start()
 
     def close(self):
@@ -167,7 +175,7 @@ class MultiGateway:
                  startup_wait: float = 18, switch_grace: float = 20,
                  startup_reserve: float = 30, telemetry: Telemetry | None = None,
                  profile_slot: int = 1, require_startup_reserve: bool = False,
-                 prefer_owner_tuning: bool = False, upstream_slots=None):
+                 prefer_owner_tuning: bool = False, upstream_slots=None, session_slots=None):
         self.telemetry = telemetry
         self.profile_slot = profile_slot
         self.prefer_owner_tuning = prefer_owner_tuning
@@ -180,6 +188,7 @@ class MultiGateway:
         self.cache_mib = cache_mib
         self.max_streams = max_streams
         self.upstream_slots = upstream_slots or UpstreamSlots(max_streams)
+        self.session_slots = session_slots
         self.idle_seconds = idle_seconds
         self.startup_wait = startup_wait
         self.startup_reserve = min(startup_reserve, delay)
@@ -237,7 +246,7 @@ class MultiGateway:
                           on_event=record_event if self.telemetry else None)
         # The callback belongs to the gateway; a strong reference would retain its cache.
         gateway_ref = weakref.ref(gateway)
-        return ActiveStream(channel, gateway, pinned, standby)
+        return ActiveStream(channel, gateway, pinned, standby, self.session_slots)
 
     def start(self, cid: str, *, pinned: bool = False, standby: bool = False,
               denial: dict | None = None, superseded=None, protected=(),
@@ -259,7 +268,16 @@ class MultiGateway:
                     stream.standby = False  # Real viewers take precedence.
                 return stream
             self.sweep_locked()
-            if len(self.active) >= self.max_streams and not standby:
+            def at_capacity():
+                if len(self.active) >= self.max_streams:
+                    return True
+                if self.session_slots is None:
+                    return False
+                status = self.session_slots.snapshot()
+                return status["upstream_requests_active"] >= status["upstream_request_limit"]
+
+            reclaimed = False
+            if at_capacity() and not standby:
                 # The cabinet owner can reclaim a standby even while a guest
                 # uses it. The guest mux keeps published segments and can
                 # select another source on its next manifest request.
@@ -269,7 +287,8 @@ class MultiGateway:
                     sid, old = min(disposable, key=lambda row: row[1].accessed)
                     old.close()
                     del self.active[sid]
-            if len(self.active) >= self.max_streams and not standby:
+                    reclaimed = True
+            if at_capacity() and not standby and not reclaimed:
                 # Only real viewers may reclaim idle sessions. A CDN mirror
                 # must never displace another cabin's selected channel.
                 # A channel-switching TV may keep two stopped channels in
@@ -285,10 +304,22 @@ class MultiGateway:
                     oldest.close()
                     del self.active[oldest_id]
                     self.recycled_idle_streams += 1
+                    reclaimed = True
             if len(self.active) >= self.max_streams:
                 self.record_capacity_denial(denial, count=count_denial)
                 return None
-            stream = self._new_stream(self.channels[cid], pinned, standby)
+            # Keep the permit until the worker really exits, including an
+            # in-flight provider read after close(). Never evict another cabinet.
+            if self.session_slots is not None and not self.session_slots.acquire(
+                    timeout=0.25 if reclaimed else 0):
+                self.record_capacity_denial(denial, count=count_denial)
+                return None
+            try:
+                stream = self._new_stream(self.channels[cid], pinned, standby)
+            except BaseException:
+                if self.session_slots is not None:
+                    self.session_slots.release()
+                raise
             self.active[cid] = stream
             return stream
 
@@ -383,6 +414,10 @@ class MultiGateway:
                 "max_streams": self.max_streams,
                 **(self.upstream_slots.snapshot() if include_standby else
                    {"upstream_request_limit": self.upstream_slots.limit}),
+                **({"subscription_group": self.upstream_slots.group_id,
+                    "subscription_stream_limit": self.session_slots.snapshot()["upstream_request_limit"],
+                    "subscription_streams_active": self.session_slots.snapshot()["upstream_requests_active"]}
+                   if include_standby and self.session_slots is not None else {}),
                 "delay_seconds": self.delay,
                 "startup_wait_seconds": self.startup_wait,
                 "warmup_successes": self.warmup_successes,
@@ -892,8 +927,6 @@ def main(argv=None):
     # only when the operator explicitly selects a known legacy channel.
     if prewarm:
         manager.legacy_channel_id = prewarm[0]
-    for cid in prewarm:
-        manager.start(cid, pinned=True)
     profile_registry = create_profile_registry(
         store, manager, token, args.epg_file,
         dict(delay=args.delay, timeout=args.timeout, poll=args.poll,
@@ -901,6 +934,10 @@ def main(argv=None):
              idle_seconds=args.idle_seconds, startup_wait=args.startup_wait,
              switch_grace=args.switch_grace, startup_reserve=args.startup_reserve,
              telemetry=telemetry, require_startup_reserve=args.require_startup_reserve))
+    if not profile_registry.legacy_detached:
+        for cid in prewarm:
+            if manager.start(cid, pinned=True) is None:
+                break
     server = ThreadingHTTPServer((args.host, args.port),
                                  make_multi_handler(manager, token, public_base_url,
                                                     args.epg_file, profile_registry))
