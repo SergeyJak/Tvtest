@@ -228,6 +228,17 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                         if not shared:
                             superseded = old_worker
                             protected.discard(old_worker)
+                # A one-channel cabinet has one playback allocation. Its next
+                # selection replaces that allocation even for legacy clients
+                # that do not send a device ID.
+                if manager.max_streams == 1 and tuning is None:
+                    previous = next((other for other in self.tunings.values()
+                                     if other.mux.home_slot == home and other.mux.channel_id != cid), None)
+                    if previous is not None:
+                        old_source = previous.sources.get(home)
+                        if old_source is not None and old_source[0] is manager:
+                            superseded = old_source[1]
+                            protected.discard(superseded)
             worker = self.start_home(manager, cid, denial=denial, superseded=superseded,
                                      protected=protected, count_denial=False)
             # A new selection can bypass a busy home source with an already
@@ -268,6 +279,10 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 elif not require_ready:
                     mux.restart_session(time.monotonic())
                 tuning = self.tunings[session_key] = MultiOutputTuning(mux, manager, checkpoint, player_limit=32 if multi else 2)
+            if multi and manager.max_streams == 1:
+                for old_key, old in list(self.tunings.items()):
+                    if old_key != session_key and old.mux.home_slot == home:
+                        self._end_tuning(old_key, reserves.values() if require_ready else ())
             tuning.note_player(player, now)
             self._note_multi_device(session_key, player, now)
             if not require_ready:

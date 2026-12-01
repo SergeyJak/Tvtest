@@ -101,7 +101,7 @@ class EdemPlaybackTests(unittest.TestCase):
         for seq in previous:
             self.assertGreaterEqual(seq, seconds - 3)
 
-    def check_duplicate_cabinets_retune_without_interrupting_other_tv(self, multi):
+    def check_duplicate_cabinets_retune_without_interrupting_other_tv(self, multi, anonymous=False):
         started = time.monotonic()
 
         class Origin(BaseHTTPRequestHandler):
@@ -160,7 +160,8 @@ class EdemPlaybackTests(unittest.TestCase):
         self.assertNotEqual(main["token"], sergey["token"])
 
         def tune_url(row, index, player):
-            return f"{base}/{row['token']}/channel/{channels[index].id}/index.m3u8?device={player}"
+            query = "" if anonymous else f"?device={player}"
+            return f"{base}/{row['token']}/channel/{channels[index].id}/index.m3u8{query}"
 
         def read_segment(url, expected):
             with urlopen(url, timeout=10) as response:
@@ -225,3 +226,9 @@ class EdemPlaybackTests(unittest.TestCase):
 
     def test_duplicate_cabinets_retune_multi_output(self):
         self.check_duplicate_cabinets_retune_without_interrupting_other_tv(True)
+
+    def test_anonymous_duplicate_cabinets_retune_multi_output(self):
+        self.check_duplicate_cabinets_retune_without_interrupting_other_tv(True, anonymous=True)
+
+    def test_anonymous_duplicate_cabinets_retune_default(self):
+        self.check_duplicate_cabinets_retune_without_interrupting_other_tv(False, anonymous=True)
