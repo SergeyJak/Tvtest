@@ -1635,7 +1635,7 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(managers[1].session_slots.in_use, 1)
         self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
 
-    def check_allocated_owner_can_reclaim_selected_standby(self, multi):
+    def check_allocated_owner_uses_free_guest_without_eviction(self, multi):
         from iptv_profiles import atomic_private_write
         atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
         tokens, managers = self.single_reserve_setup(multi)
@@ -1652,20 +1652,42 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(mux.source_slot, 2)
         self.assertIs(mux.source_stream, reserve)
         self.assertTrue(reserve.standby)
-        # An explicitly allocated slot belongs to its owner. Old guest
-        # segments are retained by its virtual timeline, not the provider worker.
-        owner = self.registry.start_home(managers[2], first)
-        self.assertIsNotNone(owner)
-        self.assertIs(managers[2].active[first], owner)
-        self.assertTrue(reserve.gateway.stop.is_set())
-        self.assertEqual(managers[2].session_slots.in_use, 1)
+        # The owner must not interrupt the guest already watching. Cabinet
+        # 3 is free but cold, so the new selection must start it on demand.
+        self.assertIsNone(self.registry.start_home(managers[2], first))
+        owner_mux, candidates = self.registry.failover_for(tokens[2], first, player="owner-tv")
+        self.assertIsNotNone(owner_mux)
+        self.assertNotIn(2, dict(candidates))
+        alternate = dict(candidates)[3]
+        self.fill_cache(alternate, "owner-alternate")
+        self.assertEqual(self.fetch_manifest(tokens[2], first, "owner-tv")[0], 200)
+        self.assertEqual(owner_mux.source_slot, 3)
+        self.assertIs(managers[2].active[second], reserve)
+        self.assertFalse(reserve.gateway.stop.is_set())
+        self.assertEqual(self.fetch_manifest(tokens[1], second, "primary-tv")[0], 200)
+        self.assertIs(mux.source_stream, reserve)
         self.assertFalse(busy.gateway.stop.is_set())
 
-    def test_allocated_owner_can_reclaim_selected_standby_default(self):
-        self.check_allocated_owner_can_reclaim_selected_standby(False)
+        # The guest leaves. The owner continues on its current good source
+        # until selecting a different channel, then prefers its own CDN.
+        guest_key = next(key for key, value in self.registry.tunings.items() if value.mux is mux)
+        self.registry._end_tuning(guest_key)
+        self.assertTrue(reserve.finished.wait(2))
+        self.assertEqual(self.fetch_manifest(tokens[2], first, "owner-tv")[0], 200)
+        self.assertEqual(owner_mux.source_slot, 3)
+        self.assertNotIn(first, managers[2].active)
+        new_mux, candidates = self.registry.failover_for(tokens[2], second, player="owner-tv")
+        home = dict(candidates)[2]
+        self.fill_cache(home, "owner-home")
+        self.assertEqual(self.fetch_manifest(tokens[2], second, "owner-tv")[0], 200)
+        self.assertEqual(new_mux.source_slot, 2)
+        self.assertFalse(busy.gateway.stop.is_set())
 
-    def test_allocated_owner_can_reclaim_selected_standby_multi_output(self):
-        self.check_allocated_owner_can_reclaim_selected_standby(True)
+    def test_allocated_owner_uses_free_guest_without_eviction_default(self):
+        self.check_allocated_owner_uses_free_guest_without_eviction(False)
+
+    def test_allocated_owner_uses_free_guest_without_eviction_multi_output(self):
+        self.check_allocated_owner_uses_free_guest_without_eviction(True)
 
     def test_busy_primary_uses_ready_independent_reserve_default(self):
         self.check_busy_primary_uses_ready_independent_reserve(False)

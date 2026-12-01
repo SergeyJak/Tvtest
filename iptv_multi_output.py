@@ -194,6 +194,10 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             tuning = self.tunings.get(session_key)
             retuning = tuning is not None and tuning.mux.channel_id != cid
             new_selection = tuning is None or retuning
+            if not new_selection and self._keep_guest_selection(tuning, now):
+                tuning.note_player(player, now)
+                self._note_multi_device(session_key, player, now)
+                return tuning.mux, tuning.candidates()
             dedicated = player is not None and manager.prefer_owner_tuning and (
                 manager.max_streams == 1 or (self.uniform_capacity and home != 1))
             superseded = None
@@ -267,14 +271,26 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 if history:
                     mux.switches = history.switches
                     mux.switch_events = history.events.copy()
+            if (require_ready and tuning is not None and not retuning
+                    and manager.owner_reserved and tuning.mux.source_slot is None
+                    and any(slot != home and not pair[1].gateway.stop.is_set()
+                            for slot, pair in tuning.sources.items())):
+                tuning.note_player(player, now)
+                return tuning.mux, tuning.candidates()
             if require_ready:
-                if manager.owner_reserved:
-                    # Capacity contention is not a CDN failure. Never route a
-                    # new selection away from its explicitly allocated source.
-                    manager.record_capacity_denial(denial)
-                    return None, []
-                reserves, unavailable = self._reserves(home, manager, wanted, ready_only=True)
-                if not self._start_on_reserve(mux, reserves, now):
+                # A previous borrowed slot belongs to this departing
+                # selection only if no other tuning still references it.
+                # Ending it makes that allocation available for retune.
+                if manager.owner_reserved and manager.max_streams == 1:
+                    for old_key, old in list(self.tunings.items()):
+                        if (old.mux.home_slot == home and old.mux.channel_id != cid
+                                and old.mux.source_slot not in (None, home)
+                                and not any(other != player and now - seen < SESSION_IDLE_SECONDS
+                                            for other, seen in old.players.items())):
+                            self._end_tuning(old_key)
+                reserves, unavailable, admitted = self._start_available_guest(
+                    home, manager, wanted, mux, now)
+                if not admitted:
                     manager.record_capacity_denial(None)
                     return None, []
             if tuning is None or retuning:
@@ -297,7 +313,10 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             tuning.note_player(player, now)
             self._note_multi_device(session_key, player, now)
             if not require_ready:
-                reserves, unavailable = self._reserves(home, manager, wanted)
+                if manager.owner_reserved and worker is None:
+                    reserves, unavailable = self._single_reserve(home, manager, wanted)
+                else:
+                    reserves, unavailable = self._reserves(home, manager, wanted)
             sources = {home: (manager, worker)} if worker is not None else {}
             if worker is None:
                 unavailable[home] = {"state": "STREAM_LIMIT", **(denial or {})}
