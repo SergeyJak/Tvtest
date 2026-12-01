@@ -7,6 +7,7 @@ random path tokens. Saving a profile swaps only that profile's manager.
 from __future__ import annotations
 
 import hmac
+import hashlib
 import json
 import logging
 import re
@@ -168,10 +169,20 @@ class ProfileRegistry:
     def __init__(self, store: ProfileStore, legacy_manager, legacy_token: str,
                  legacy_epg: Path | None, manager_options: dict):
         self.store = store
+        self.upstream_slots = {}
+        self.session_slots = {}
+        self.capacities = {}
         self.legacy_manager = legacy_manager
         self.legacy_token = legacy_token
         self.legacy_epg = legacy_epg
         self.options = dict(manager_options)
+        self.shared_subscriptions = self._load_shared_subscriptions()
+        from iptv_multi import UpstreamSlots
+        legacy_key = self._subscription_key({"slot": 1, "source_url": legacy_manager.private_url or ""})
+        self.upstream_slots[legacy_key] = legacy_manager.upstream_slots
+        if legacy_manager.session_slots is None:
+            legacy_manager.session_slots = UpstreamSlots(legacy_manager.max_streams)
+        self.session_slots[legacy_key] = legacy_manager.session_slots
         self.uniform_capacity = (store.directory / "two-streams-per-cabinet.enabled").exists()
         self.single_reserve = (store.directory / "single-reserve.enabled").is_file()
         self.lock = threading.RLock()
@@ -204,20 +215,99 @@ class ProfileRegistry:
             self._reload_routes()
             self.last_mtime = key
 
+    def _load_shared_subscriptions(self):
+        # Private operator configuration, read only at startup. Different CDN
+        # URLs can belong to the same subscription; never guess from a host.
+        path = self.store.directory / "shared-subscriptions.json"
+        if not path.exists():
+            return {}
+        try:
+            if path.is_symlink() or path.stat().st_mode & 0o077:
+                raise ValueError("unsafe permissions")
+            groups = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(groups, list):
+                raise ValueError("invalid groups")
+            result = {}
+            for group in groups:
+                if (not isinstance(group, list) or not 2 <= len(group) <= 5
+                        or any(type(slot) is not int or slot not in range(1, 6) for slot in group)
+                        or len(set(group)) != len(group)
+                        or any(slot in result for slot in group)):
+                    raise ValueError("invalid group")
+                key = ("group", tuple(sorted(group)))
+                result.update((slot, key) for slot in group)
+            return result
+        except (OSError, ValueError, TypeError):
+            raise ValueError("Invalid private shared-subscriptions.json") from None
+
+    def _subscription_key(self, row):
+        slot = row["slot"]
+        if slot in self.shared_subscriptions:
+            return self.shared_subscriptions[slot]
+        url = row["source_url"] or (self.legacy_manager.private_url if slot == 1 else None)
+        if url:
+            # Hash in memory only. Do not expose source URL or credentials.
+            return ("url", hashlib.sha256(url.encode("utf-8")).digest())
+        return ("slot", slot)
+
+    def _prepare_capacities(self, rows):
+        from iptv_multi import UpstreamSlots
+
+        groups = {}
+        capacities = {}
+        for row in rows:
+            slot = row["slot"]
+            default = 2 if self.uniform_capacity else (
+                self.options["max_streams"] if slot == 1 else 1)
+            limit = row.get("max_streams", default)
+            key = self._subscription_key(row)
+            groups.setdefault(key, []).append((row, limit))
+            capacities[slot] = (max(default, limit), key)
+        for key, members in groups.items():
+            configured = [(row, limit) for row, limit in members if self.store.configured(row)] or members
+            limit = min(streams for _, streams in configured)
+            requests = min(row.get("max_requests", streams) for row, streams in configured)
+            if key not in self.upstream_slots:
+                self.upstream_slots[key] = UpstreamSlots(requests)
+                self.session_slots[key] = UpstreamSlots(limit)
+            else:
+                self.upstream_slots[key].resize(requests)
+                self.session_slots[key].resize(limit)
+        self.capacities = {
+            slot: (workers, self.upstream_slots[key], self.session_slots[key])
+            for slot, (workers, key) in capacities.items()
+        }
+
+    def _capacity(self, row):
+        return self.capacities[row["slot"]]
+
+    @staticmethod
+    def _same_subscription(owner, candidate):
+        return owner.upstream_slots is candidate.upstream_slots
+
+    @staticmethod
+    def _subscription_full(manager):
+        if manager.session_slots is None:
+            return False
+        with manager.session_slots.condition:
+            slots = manager.session_slots
+            draining = any(item.owns_session for item in manager.draining_reserves)
+            return slots.in_use > slots.limit or (slots.in_use == slots.limit and not draining)
+
     def _reload_routes(self):
         from iptv_multi import MultiGateway, channels_from_text
 
         # The writer replaces the snapshot and profiles.json under this lock.
         with self.store._locked():
             rows = self.store.all()
+            self._prepare_capacities(rows)
             routes = {}
             live_slots = set()
             for row in rows:
                 slot, token = row["slot"], row["token"]
-                limit = row.get("max_streams", 2 if self.uniform_capacity else (
-                    self.options["max_streams"] if slot == 1 else 1))
+                worker_limit, slots, sessions = self._capacity(row)
                 if slot == 1 and not row["source_url"]:
-                    self.legacy_manager.set_max_streams(limit)
+                    self.legacy_manager.max_streams = worker_limit
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -233,19 +323,21 @@ class ProfileRegistry:
                     self.legacy_manager.close()
                     self.legacy_detached = True
                 cached = self.managers.get(slot)
-                if cached and cached[0] == row["revision"]:
+                if cached and cached[0] == row["revision"] and cached[1].upstream_slots is slots:
                     manager = cached[1]
                     # A scheduled refresh may rotate URLs without changing
                     # channel IDs. New workers use the updated catalog.
                     with manager.lock:
                         manager.set_channels(channels)
-                        manager.set_max_streams(limit)
+                        manager.max_streams = worker_limit
                 else:
                     opts = dict(self.options)
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = limit
+                    opts["max_streams"] = worker_limit
+                    opts["upstream_slots"] = slots
+                    opts["session_slots"] = sessions
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
@@ -296,6 +388,52 @@ class ProfileRegistry:
                 return matches[0].id
         return None
 
+    def start_home(self, manager, cid, *, denial=None, superseded=None,
+                   protected=(), count_denial=True):
+        """Give an owner priority over unused reserves of the same subscription.
+
+        Registry lock serializes tuning decisions; manager locks keep cleanup
+        and native requests from changing either worker during the handoff.
+        An actively selected guest or an owner's worker is never a donor.
+        """
+        with self.lock:
+            worker = manager.start(cid, denial=denial, superseded=superseded,
+                                   protected=protected, count_denial=False)
+            if worker is not None:
+                return worker
+            slots = manager.session_slots
+            if slots is not None:
+                selected = {t.mux.source_stream for t in self.tunings.values()}
+                for donor, _, _ in self.routes.values():
+                    if donor is manager or donor.session_slots is not slots:
+                        continue
+                    with donor.lock, manager.lock:
+                        if len(manager.active) >= manager.max_streams:
+                            break
+                        candidates = sorted(
+                            (item for item in donor.active.values()
+                             if item.standby and not item.pinned
+                             and not item.pending_requests and item not in selected),
+                            key=lambda item: item.accessed)
+                        for candidate in candidates:
+                            worker = manager.start(
+                                cid, denial=denial, superseded=superseded,
+                                protected=protected, count_denial=False,
+                                external_reserve=(donor, candidate))
+                            if worker is None:
+                                continue
+                            if candidate.gateway.stop.is_set():
+                                for tuning in self.tunings.values():
+                                    for slot, pair in list(tuning.sources.items()):
+                                        if pair == (donor, candidate):
+                                            del tuning.sources[slot]
+                                            tuning.unavailable[slot] = {"state": "STREAM_LIMIT"}
+                            if denial is not None:
+                                denial.clear()
+                            return worker
+            manager.record_capacity_denial(denial, count=count_denial)
+            return None
+
     def _release_unused(self, reserves):
         for manager, worker in reserves:
             if any((manager, worker) in tuning.sources.values() for tuning in self.tunings.values()):
@@ -304,6 +442,7 @@ class ProfileRegistry:
                 cid = worker.channel.id
                 if (manager.active.get(cid) is worker and worker.standby
                         and not worker.pinned and not worker.pending_requests):
+                    manager.draining_reserves.add(worker)
                     worker.close()
                     del manager.active[cid]
 
@@ -408,11 +547,8 @@ class ProfileRegistry:
                 if retuning and isinstance(player, str) and player in tuning.players and home in tuning.sources:
                     superseded = tuning.sources[home][1]
                 protected = self._selected_guest_workers(home)
-            worker = manager.start(cid, denial=denial, superseded=superseded,
-                                   protected=protected, count_denial=False)
-            if worker is None and not dedicated:
-                manager.record_capacity_denial(None)
-                return None, []
+            worker = self.start_home(manager, cid, denial=denial, superseded=superseded,
+                                     protected=protected, count_denial=False)
             # A new selection can bypass a busy home source with an already
             # playable reserve. Keep the existing tuning if there is none.
             require_ready = worker is None and (tuning is None or retuning or not tuning.mux.history)
@@ -501,6 +637,9 @@ class ProfileRegistry:
                 unavailable[slot] = {"state": "GUEST_RESERVED"}
                 continue
             manager = route[0]
+            if self._same_subscription(owner, manager):
+                unavailable[slot] = {"state": "SAME_SUBSCRIPTION"}
+                continue
             matching = self._matching_channel_id(owner, manager, wanted)
             if matching is None:
                 unavailable[slot] = {"state": "NO_UNIQUE_CHANNEL_MATCH"}
@@ -516,7 +655,7 @@ class ProfileRegistry:
                 if ready_only and not (health and health["fresh"]):
                     unavailable[slot] = {"state": "NOT_READY"}
                     continue
-                if worker is None and occupied >= manager.max_streams:
+                if worker is None and (occupied >= manager.max_streams or self._subscription_full(manager)):
                     capacity = {}
                     manager.record_capacity_denial(capacity, count=False)
                     unavailable[slot] = {"state": "STREAM_LIMIT", **capacity}
@@ -623,6 +762,9 @@ class ProfileRegistry:
                 unavailable[slot] = {"state": "ISOLATED_CABINET"}
                 continue
             manager = route[0]
+            if self._same_subscription(owner, manager):
+                unavailable[slot] = {"state": "SAME_SUBSCRIPTION"}
+                continue
             matching_id = self._matching_channel_id(owner, manager, wanted)
             if matching_id is None:
                 unavailable[slot] = {"state": "NO_UNIQUE_CHANNEL_MATCH"}

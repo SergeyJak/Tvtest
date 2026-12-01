@@ -12,6 +12,14 @@
     if (node) node.textContent = value === null || value === undefined ? "—" : String(value);
   }
   function n(value) { return value === null || value === undefined ? "—" : fmt.format(value); }
+  function requestLoad(source) {
+    if (source?.upstream_requests_active == null || source.upstream_request_limit == null) return "—";
+    return n(source.upstream_requests_active) + " / " + n(source.upstream_request_limit);
+  }
+  function subscriptionLoad(source) {
+    if (source?.subscription_streams_active == null || source.subscription_stream_limit == null) return "—";
+    return n(source.subscription_streams_active) + " / " + n(source.subscription_stream_limit);
+  }
   function bytes(value) {
     if (!value && value !== 0) return "—";
     return value < 1048576 ? Math.round(value / 1024) + " КБ" : (value / 1048576).toFixed(1).replace(".", ",") + " МБ";
@@ -159,7 +167,7 @@
       data.cabins.forEach(item => {
         const row = element("div", "resource-cabin");
         row.append(element("span", "", item.name || "Кабинет " + item.slot));
-        row.append(element("strong", "", n(item.active_streams) + " / " + n(item.max_streams) + " потоков"));
+        row.append(element("strong", "", "Потоки " + subscriptionLoad(item) + " · HTTP " + requestLoad(item) + " · В очереди: " + n(item.upstream_requests_waiting)));
         cabins.append(row);
       });
     }
@@ -432,9 +440,10 @@
       [
         ["Телевизоров на CDN", streamLive && active?.source_viewer_load
           ? n(active.source_viewer_load[String(slot)] || 0) : "—"],
-        ["Входящих потоков", (() => {
+        ["Потоки подписки", subscriptionLoad((data.cabins || []).find(c => Number(c.slot) === slot))],
+        ["Запросы к Edem", (() => {
           const cabin = (data.cabins || []).find(c => Number(c.slot) === slot);
-          return cabin ? n(cabin.active_streams) + " / " + n(cabin.max_streams) : "—";
+          return requestLoad(cabin);
         })()],
         ["Видео в кэше", streamLive && video != null ? duration(video) : "—"],
         ["Новый сегмент", streamLive && source?.age_seconds != null
@@ -496,8 +505,9 @@
       online ? "● Система работает" : "● Шлюз недоступен", !online);
     badge("system-badge", online ? "● На связи" : "● Нет связи", !online);
     text("metric-channels", n(data.channels));
-    text("metric-streams", n(data.active_streams));
-    text("metric-capacity", data.max_streams !== null ? " / " + n(data.max_streams) : "");
+    text("metric-streams", n(data.upstream_requests_active));
+    text("metric-queue", n(data.upstream_requests_waiting));
+    text("metric-capacity", data.upstream_request_limit != null ? " / " + n(data.upstream_request_limit) : "");
     const percent = pct(data.epg.covered, data.channels);
     text("metric-coverage", percent === null ? "—" : percent.toLocaleString("ru-RU") + "%");
     text("metric-coverage-sub", percent === null ? "Идёт проверка EPG" : n(data.epg.covered) + " каналов с программой");
@@ -509,7 +519,7 @@
       ? "conic-gradient(#34465a 0% 100%)"
       : "conic-gradient(#73e7d0 0% " + percent + "%, #34465a " + percent + "% 100%)";
     text("status-gateway", online ? "Работает" : "Недоступен");
-    text("status-limit", n(data.max_streams));
+    text("status-limit", n(data.subscription_stream_limit ?? data.upstream_request_limit));
     text("status-delay", data.delay_seconds === null ? "—" : n(data.delay_seconds) + " с");
     text("status-epg-date", date(data.epg.updated_at));
     text("status-epg-size", bytes(data.epg.size_bytes));
@@ -523,7 +533,8 @@
     text("epg-file-size", bytes(data.epg.size_bytes));
     text("epg-programmes", n(data.epg.programmes));
     text("epg-updated", date(data.epg.updated_at));
-    text("sys-capacity", data.max_streams === null ? "—" : n(data.active_streams) + " / " + n(data.max_streams));
+    text("sys-capacity", requestLoad(data));
+    text("sys-subscription-capacity", subscriptionLoad(data));
     text("sys-delay", data.delay_seconds === null ? "—" : data.delay_seconds + " с");
     text("sys-denials", n(data.stream_limit_denials));
     text("sys-timeouts", n(data.warmup_timeouts));
@@ -729,27 +740,21 @@
                    profile.configured ? "Оставь пустым, чтобы сохранить текущий источник" : "https://provider.example/playlist.m3u", false, "url");
       profileField(form, "profile-" + slot + "-epg-source", "Отдельный EPG URL (необязательно)", "",
                    "Если в M3U нет XMLTV или хочешь указать другой", false, "url");
-      const limitField = element("div", "profile-field");
-      const limitId = "profile-" + slot + "-limit";
-      const limitLabel = element("label", "", "Максимум входящих потоков CDN");
-      limitLabel.htmlFor = limitId;
-      const limitSelect = element("select", "");
-      limitSelect.id = limitId;
-      if (profile.max_streams == null) {
-        const inherited = element("option", "", "Текущий лимит" +
-          (profile.inherited_max_streams != null ? " (" + profile.inherited_max_streams + ")" : ""));
-        inherited.value = "";
-        limitSelect.append(inherited);
+      for (const [field, suffix, label, fallback] of [
+        ["max_streams", "limit", "Активные каналы подписки Edem", "По настройкам шлюза"],
+        ["max_requests", "requests", "Параллельные HTTP-запросы к Edem", "По лимиту каналов"]
+      ]) {
+        const container = element("div", "profile-field");
+        const select = element("select", "");
+        select.id = "profile-" + slot + "-" + suffix;
+        const caption = element("label", "", label);
+        caption.htmlFor = select.id;
+        if (profile[field] == null) select.add(new Option(fallback, ""));
+        [1, 2].forEach(value => select.add(new Option(String(value), String(value))));
+        select.value = String(profile[field] ?? "");
+        container.append(caption, select);
+        form.append(container);
       }
-      [1, 2].forEach(value => {
-        const option = element("option", "", value + (value === 1 ? " поток" : " потока"));
-        option.value = String(value);
-        limitSelect.append(option);
-      });
-      limitSelect.value = profile.max_streams == null ? "" : String(profile.max_streams);
-      limitField.append(limitLabel, limitSelect,
-        element("p", "profile-limit-note", "Общий лимит основного и резервного входящих потоков этого CDN. При снижении уже работающие потоки не прерываются, новые ждут освобождения места."));
-      form.append(limitField);
       const save = element("button", "primary-btn profile-save-btn", "Сохранить кабинет ↗");
       save.type = "submit";
       form.append(save);
@@ -806,6 +811,8 @@
     const body = {name};
     const limit = $("profile-" + slot + "-limit").value;
     if (limit) body.max_streams = Number(limit);
+    const requests = $("profile-" + slot + "-requests").value;
+    if (requests) body.max_requests = Number(requests);
     if (source) body.m3u_url = source;
     if (epg) body.epg_url = epg;
     button.disabled = true;

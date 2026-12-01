@@ -18,10 +18,12 @@ from email.utils import formatdate, parsedate_to_datetime
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.parse
 import weakref
+from contextlib import nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -98,13 +100,31 @@ class UpstreamSlots:
         self.limit = limit
         self.in_use = 0
         self.condition = threading.Condition()
+        self.waiters = []
+        self.group_id = secrets.token_hex(8)
 
-    def acquire(self, timeout=None):
+    def acquire(self, timeout=None, *, stop=None):
+        # A worker filling its initial cache must yield to other channels
+        # between segments, even if it immediately asks for another permit.
+        ticket = object()
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self.condition:
-            if not self.condition.wait_for(lambda: self.in_use < self.limit, timeout):
+            self.waiters.append(ticket)
+            try:
+                while stop is None or not stop.is_set():
+                    if self.waiters[0] is ticket and self.in_use < self.limit:
+                        self.in_use += 1
+                        return True
+                    wait = None if deadline is None else deadline - time.monotonic()
+                    if wait is not None and wait <= 0:
+                        break
+                    if stop is not None:
+                        wait = min(wait, 0.25) if wait is not None else 0.25
+                    self.condition.wait(wait)
                 return False
-            self.in_use += 1
-            return True
+            finally:
+                self.waiters.remove(ticket)
+                self.condition.notify_all()
 
     def release(self):
         with self.condition:
@@ -113,6 +133,12 @@ class UpstreamSlots:
             self.in_use -= 1
             self.condition.notify_all()
 
+    def snapshot(self):
+        with self.condition:
+            return {"upstream_request_limit": self.limit,
+                    "upstream_requests_active": self.in_use,
+                    "upstream_requests_waiting": len(self.waiters)}
+
     def resize(self, limit):
         with self.condition:
             self.limit = limit
@@ -120,8 +146,8 @@ class UpstreamSlots:
 
 
 class ActiveStream:
-    def __init__(self, channel: Channel, gateway: Gateway, slots: UpstreamSlots,
-                 pinned: bool = False, standby: bool = False):
+    def __init__(self, channel: Channel, gateway: Gateway,
+                 pinned: bool = False, standby: bool = False, session_slots=None, wait_for=None):
         self.channel = channel
         self.delivery_generation = str(time.monotonic_ns())
         self.gateway = gateway
@@ -129,19 +155,24 @@ class ActiveStream:
         self.standby = standby
         self.accessed = time.monotonic()
         self.pending_requests = 0
-        self.worker = threading.Thread(target=self._run, args=(slots,), daemon=True)
-        self.worker.start()
+        self.finished = threading.Event()
+        self.owns_session = session_slots is not None
 
-    def _run(self, slots: UpstreamSlots):
-        # A replaced worker may still be reading from the provider.
-        while not self.gateway.stop.is_set():
-            if slots.acquire(timeout=0.25):
-                try:
-                    if not self.gateway.stop.is_set():
-                        self.gateway.run()
-                finally:
-                    slots.release()
-                return
+        def run():
+            try:
+                if wait_for is not None:
+                    wait_for.wait()
+                if not gateway.stop.is_set():
+                    gateway.run()
+            finally:
+                if session_slots is not None:
+                    with session_slots.condition:
+                        if self.owns_session:
+                            session_slots.release()
+                            self.owns_session = False
+                self.finished.set()
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
 
     def close(self):
         self.gateway.stop.set()
@@ -155,7 +186,7 @@ class MultiGateway:
                  startup_wait: float = 18, switch_grace: float = 20,
                  startup_reserve: float = 30, telemetry: Telemetry | None = None,
                  profile_slot: int = 1, require_startup_reserve: bool = False,
-                 prefer_owner_tuning: bool = False):
+                 prefer_owner_tuning: bool = False, upstream_slots=None, session_slots=None):
         self.telemetry = telemetry
         self.profile_slot = profile_slot
         self.prefer_owner_tuning = prefer_owner_tuning
@@ -167,7 +198,8 @@ class MultiGateway:
         self.poll = poll
         self.cache_mib = cache_mib
         self.max_streams = max_streams
-        self.upstream_slots = UpstreamSlots(max_streams)
+        self.upstream_slots = upstream_slots or UpstreamSlots(max_streams)
+        self.session_slots = session_slots
         self.idle_seconds = idle_seconds
         self.startup_wait = startup_wait
         self.startup_reserve = min(startup_reserve, delay)
@@ -179,6 +211,7 @@ class MultiGateway:
         self.recycled_idle_streams = 0
         self.lock = threading.RLock()
         self.active: dict[str, ActiveStream] = {}
+        self.draining_reserves = weakref.WeakSet()
         self.stop = threading.Event()
         # The previous single-channel TV playlist pointed at /index.m3u8
         # and /segment/<seq>.ts. Keep those URLs working for one explicitly
@@ -187,14 +220,6 @@ class MultiGateway:
         self.catalog_requests = 0
         self.legacy_manifest_requests = 0
         self.legacy_segment_requests = 0
-
-    def set_max_streams(self, limit):
-        # Do not destroy a worker or its cached HLS window to change capacity.
-        # If already over the new limit, no additional upstream can acquire
-        # a permit until existing downloads finish and workers drain.
-        with self.lock:
-            self.upstream_slots.resize(limit)
-            self.max_streams = limit
 
     def set_channels(self, channels: list[Channel]):
         self.channels = {c.id: c for c in channels}
@@ -209,7 +234,7 @@ class MultiGateway:
         # identical channels watched through separate subscription cabinets.
         return cid if self.profile_slot == 1 else f"p{self.profile_slot}:{cid}"
 
-    def _new_stream(self, channel: Channel, pinned: bool, standby: bool = False) -> ActiveStream:
+    def _new_stream(self, channel: Channel, pinned: bool, standby: bool = False, wait_for=None) -> ActiveStream:
         def refresh() -> str:
             text = private_playlist_text(self.path, self.private_url, self.timeout)
             updated = next((c for c in channels_from_text(text)
@@ -226,21 +251,21 @@ class MultiGateway:
 
         gateway = Gateway(channel.url, delay=self.delay, timeout=self.timeout,
                           poll=self.poll, max_bytes=self.cache_mib * 1048576,
-                          source_refresher=refresh,
+                          source_refresher=refresh, upstream_slots=self.upstream_slots,
                           startup_reserve=None if pinned else self.startup_reserve,
                           fast_start=not pinned,
                           require_startup_reserve=self.require_startup_reserve,
                           on_event=record_event if self.telemetry else None)
         # The callback belongs to the gateway; a strong reference would retain its cache.
         gateway_ref = weakref.ref(gateway)
-        return ActiveStream(channel, gateway, self.upstream_slots, pinned, standby)
+        return ActiveStream(channel, gateway, pinned, standby, self.session_slots, wait_for)
 
     def start(self, cid: str, *, pinned: bool = False, standby: bool = False,
               denial: dict | None = None, superseded=None, protected=(),
-              count_denial: bool = True) -> ActiveStream | None:
+              count_denial: bool = True, external_reserve=None) -> ActiveStream | None:
         """Start a requested channel; do not silently evict active viewers."""
         with self.lock:
-            if cid not in self.channels:
+            if self.stop.is_set() or cid not in self.channels:
                 return None
             if cid in self.active:
                 stream = self.active[cid]
@@ -255,41 +280,61 @@ class MultiGateway:
                     stream.standby = False  # Real viewers take precedence.
                 return stream
             self.sweep_locked()
-            # During a live limit reduction, replacing one worker cannot
-            # admit a new channel. Let existing viewers finish normally.
-            if len(self.active) > self.max_streams:
-                self.record_capacity_denial(denial, count=count_denial)
-                return None
-            if len(self.active) >= self.max_streams and not standby:
-                # The cabinet owner can reclaim a standby even while a guest
-                # uses it. The guest mux keeps published segments and can
-                # select another source on its next manifest request.
-                disposable = [(sid, item) for sid, item in self.active.items()
-                              if item.standby and not item.pinned and item.pending_requests == 0]
-                if disposable:
-                    sid, old = min(disposable, key=lambda row: row[1].accessed)
+            slots = self.session_slots
+            with slots.condition if slots is not None else nullcontext():
+                if len(self.active) > self.max_streams or (slots and slots.in_use > slots.limit):
+                    self.record_capacity_denial(denial, count=count_denial)
+                    return None
+                full = len(self.active) >= self.max_streams or (slots and slots.in_use >= slots.limit)
+                old = None
+                old_manager = self
+                # The registry holds both manager locks for an external handoff.
+                # Never borrow a real viewer's reservation or exceed local capacity.
+                if (external_reserve is not None and not standby and slots is not None
+                        and slots.in_use == slots.limit and len(self.active) < self.max_streams):
+                    donor, candidate = external_reserve
+                    if (donor is not self and donor.session_slots is slots
+                            and candidate.owns_session and candidate.standby
+                            and not candidate.pinned and not candidate.pending_requests
+                            and donor.active.get(candidate.channel.id) is candidate):
+                        old, old_manager = candidate, donor
+                if old is None and full and len(self.active) < self.max_streams:
+                    old = next((item for item in self.draining_reserves if item.owns_session), None)
+                if old is None and full and not standby:
+                    idle = [item for item in self.active.values()
+                            if item.standby and not item.pinned and not item.pending_requests]
+                    if not idle:
+                        now = time.monotonic()
+                        idle = [item for item in self.active.values()
+                                if not item.pinned and item not in protected
+                                and (item is superseded or (not item.pending_requests and
+                                     (self.prefer_owner_tuning or now - item.accessed >= self.switch_grace)))]
+                    old = min(idle, key=lambda item: item.accessed, default=None)
+                if old is None and full:
+                    self.record_capacity_denial(denial, count=count_denial)
+                    return None
+
+                # Transfer the old reservation atomically. The successor may read
+                # only after the previous worker finishes its last provider read.
+                transfer = old is not None and old.owns_session
+                if slots and not transfer and not slots.acquire(timeout=0):
+                    self.record_capacity_denial(denial, count=count_denial)
+                    return None
+                try:
+                    stream = self._new_stream(self.channels[cid], pinned, standby,
+                                              old.finished if transfer else None)
+                except BaseException:
+                    if slots and not transfer:
+                        slots.release()
+                    raise
+                if old is not None:
+                    old.owns_session = False
                     old.close()
-                    del self.active[sid]
-            if len(self.active) >= self.max_streams and not standby:
-                # Only real viewers may reclaim idle sessions. A CDN mirror
-                # must never displace another cabin's selected channel.
-                # A channel-switching TV may keep two stopped channels in
-                # cache; reclaim only genuinely idle, unpinned sessions.
-                # Only the same player's superseded warmup may be interrupted.
-                now = time.monotonic()
-                stale = [(sid, item) for sid, item in self.active.items()
-                         if not item.pinned and item not in protected
-                         and (item is superseded or (item.pending_requests == 0 and
-                              (self.prefer_owner_tuning or now - item.accessed >= self.switch_grace)))]
-                if stale:
-                    oldest_id, oldest = min(stale, key=lambda row: row[1].accessed)
-                    oldest.close()
-                    del self.active[oldest_id]
-                    self.recycled_idle_streams += 1
-            if len(self.active) >= self.max_streams:
-                self.record_capacity_denial(denial, count=count_denial)
-                return None
-            stream = self._new_stream(self.channels[cid], pinned, standby)
+                    old_manager.draining_reserves.discard(old)
+                    if old_manager.active.get(old.channel.id) is old:
+                        del old_manager.active[old.channel.id]
+                    if not old.standby:
+                        self.recycled_idle_streams += 1
             self.active[cid] = stream
             return stream
 
@@ -382,6 +427,12 @@ class MultiGateway:
                 "channels": len(self.channels),
                 "active_streams": len(summaries),
                 "max_streams": self.max_streams,
+                **(self.upstream_slots.snapshot() if include_standby else
+                   {"upstream_request_limit": self.upstream_slots.limit}),
+                **({"subscription_group": self.upstream_slots.group_id,
+                    "subscription_stream_limit": self.session_slots.snapshot()["upstream_request_limit"],
+                    "subscription_streams_active": self.session_slots.snapshot()["upstream_requests_active"]}
+                   if include_standby and self.session_slots is not None else {}),
                 "delay_seconds": self.delay,
                 "startup_wait_seconds": self.startup_wait,
                 "warmup_successes": self.warmup_successes,
@@ -635,7 +686,8 @@ def make_multi_handler(manager: MultiGateway, token: str,
                 if selection is None:
                     tuning = None
                     raw = None
-                    stream = request_manager.start(cid, denial=denial)
+                    stream = (profile_registry.start_home(request_manager, cid, denial=denial)
+                              if profile_registry is not None else request_manager.start(cid, denial=denial))
                     if stream is not None:
                         with request_manager.lock:
                             stream.pending_requests += 1
@@ -870,9 +922,10 @@ def main(argv=None):
     telemetry = Telemetry(args.telemetry_db) if args.telemetry_db else None
     manager = MultiGateway(channels, args.playlist, private_url, args.delay,
                            args.timeout, args.poll, args.cache_mib,
-                           legacy_limit, args.idle_seconds,
+                           args.max_streams, args.idle_seconds,
                            args.startup_wait, args.switch_grace, args.startup_reserve,
-                           telemetry=telemetry, require_startup_reserve=args.require_startup_reserve)
+                           telemetry=telemetry, upstream_slots=UpstreamSlots(legacy_limit),
+                           require_startup_reserve=args.require_startup_reserve)
     try:
         token = load_or_create_token(args.token_file)
     except (OSError, UnicodeError, ValueError):
@@ -884,17 +937,12 @@ def main(argv=None):
             p.error(f"Expected exactly one prewarm channel named {name!r}, got {len(found)}")
         prewarm.append(found[0].id)
     prewarm = list(dict.fromkeys(prewarm))
-    if len(prewarm) > legacy_limit:
-        if "max_streams" not in primary_profile:
-            p.error("More prewarm channels than max-streams")
-        print(f"Cabinet 1 stream limit allows prewarming only the first {legacy_limit} channels.")
-        prewarm = prewarm[:legacy_limit]
+    if len(prewarm) > args.max_streams:
+        p.error("More prewarm channels than max-streams")
     # Preserve old /TOKEN/index.m3u8 and /TOKEN/segment/NN.ts links
     # only when the operator explicitly selects a known legacy channel.
     if prewarm:
         manager.legacy_channel_id = prewarm[0]
-    for cid in prewarm:
-        manager.start(cid, pinned=True)
     profile_registry = create_profile_registry(
         store, manager, token, args.epg_file,
         dict(delay=args.delay, timeout=args.timeout, poll=args.poll,
@@ -902,6 +950,10 @@ def main(argv=None):
              idle_seconds=args.idle_seconds, startup_wait=args.startup_wait,
              switch_grace=args.switch_grace, startup_reserve=args.startup_reserve,
              telemetry=telemetry, require_startup_reserve=args.require_startup_reserve))
+    if not profile_registry.legacy_detached:
+        for cid in prewarm:
+            if manager.start(cid, pinned=True) is None:
+                break
     server = ThreadingHTTPServer((args.host, args.port),
                                  make_multi_handler(manager, token, public_base_url,
                                                     args.epg_file, profile_registry))

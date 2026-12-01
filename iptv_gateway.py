@@ -120,6 +120,10 @@ def safe_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
+class _WorkerStopped(Exception):
+    pass
+
+
 class Gateway:
     def __init__(self, url: str, delay: float = 45, timeout: float = 12,
                  poll: float = 2, max_bytes: int = 128 * 1024 * 1024,
@@ -128,7 +132,8 @@ class Gateway:
                  refresh_cooldown: float = 20, startup_reserve: float | None = None,
                  fast_start: bool = False,
                  on_event: Callable[[str, str, float | None], None] | None = None,
-                 require_startup_reserve: bool = False):
+                 require_startup_reserve: bool = False, upstream_slots=None):
+        self.upstream_slots = upstream_slots
         self._url = url
         self.source_refresher = source_refresher
         self.refresh_cooldown = refresh_cooldown
@@ -238,7 +243,7 @@ class Gateway:
             self.last_refresh_monotonic = now
             self.source_refresh_attempts += 1
         try:
-            candidate = self.source_refresher()
+            candidate = self._upstream(self.source_refresher)
             if not candidate or urllib.parse.urlsplit(candidate).scheme not in ('http', 'https'):
                 raise ValueError('invalid_refreshed_url')
         except (OSError, UnicodeError, urllib.error.URLError, TimeoutError, ValueError, http.client.IncompleteRead) as exc:
@@ -281,13 +286,31 @@ class Gateway:
             })
         self._notify_event("upstream_error", label)
 
+    def _upstream(self, fetch, *args):
+        slots = self.upstream_slots
+        if slots is None:
+            return fetch(*args)
+        if not slots.acquire(stop=self.stop):
+            raise _WorkerStopped()
+        try:
+            if self.stop.is_set():
+                raise _WorkerStopped()
+            return fetch(*args)
+        finally:
+            slots.release()
+
+    def _read_segment(self, url):
+        start = time.monotonic()
+        data = fetch_segment(url, self.timeout, self.max_segment)
+        return data, time.monotonic() - start
+
     def cycle(self):
         # 404/502 bursts used to poll a broken provider manifest every 2 sec.
         # Bound retries while still checking regularly for a recovered feed.
         if time.monotonic() < self.manifest_backoff_until:
             return
         try:
-            body, base = media_manifest(self._url, self.timeout)
+            body, base = self._upstream(media_manifest, self._url, self.timeout)
             target, listed = parse_media(body, base)
             if not listed:
                 raise ValueError('empty_playlist')
@@ -335,9 +358,8 @@ class Gateway:
                     present = segment.sequence in self.cache
                 if present:
                     continue
-                start = time.monotonic()
                 try:
-                    data = fetch_segment(segment.url, self.timeout, self.max_segment)
+                    data, duration = self._upstream(self._read_segment, segment.url)
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.IncompleteRead) as exc:
                     self.record_upstream_failure('SEGMENT', exc, segment.sequence)
                     with self.lock:
@@ -358,10 +380,8 @@ class Gateway:
                         from_live_edge = True
                     continue
                 consecutive_misses = 0
-                duration = time.monotonic() - start
                 with self.lock:
                     self.segment_failure_streak = 0
-                with self.lock:
                     is_slow = duration >= segment.duration
                     if is_slow:
                         self.slow_segments += 1
@@ -405,7 +425,10 @@ class Gateway:
     def run(self):
         while not self.stop.is_set():
             start = time.monotonic()
-            self.cycle()
+            try:
+                self.cycle()
+            except _WorkerStopped:
+                return
             self.check_stall()
             self.stop.wait(max(0.2, self.poll - (time.monotonic() - start)))
 

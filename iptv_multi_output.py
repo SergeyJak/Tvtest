@@ -76,14 +76,14 @@ class MultiOutputProfileRegistry(ProfileRegistry):
         # The writer replaces the snapshot and profiles.json under this lock.
         with self.store._locked():
             rows = self.store.all()
+            self._prepare_capacities(rows)
             routes = {}
             live_slots = set()
             for row in rows:
                 slot, token = row["slot"], row["token"]
-                limit = row.get("max_streams", 2 if self.uniform_capacity else (
-                    self.options["max_streams"] if slot == 1 else 1))
+                worker_limit, slots, sessions = self._capacity(row)
                 if slot == 1 and not row["source_url"]:
-                    self.legacy_manager.set_max_streams(limit)
+                    self.legacy_manager.max_streams = worker_limit
                     routes[token] = (self.legacy_manager, token, self.legacy_epg)
                     continue
                 if not self.store.configured(row):
@@ -99,19 +99,21 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     self.legacy_manager.close()
                     self.legacy_detached = True
                 cached = self.managers.get(slot)
-                if cached and cached[0] == row["revision"]:
+                if cached and cached[0] == row["revision"] and cached[1].upstream_slots is slots:
                     manager = cached[1]
                     # A scheduled refresh may rotate URLs without changing
                     # channel IDs. New workers use the updated catalog.
                     with manager.lock:
                         manager.set_channels(channels)
-                        manager.set_max_streams(limit)
+                        manager.max_streams = worker_limit
                 else:
                     opts = dict(self.options)
                     # Keep original primary capacity after switching its M3U
                     # from the local file to a provider URL. A one-stream cap
                     # can block channel changes until the old stream expires.
-                    opts["max_streams"] = limit
+                    opts["max_streams"] = worker_limit
+                    opts["upstream_slots"] = slots
+                    opts["session_slots"] = sessions
                     opts["telemetry"] = self.options.get("telemetry")
                     opts["profile_slot"] = slot
                     opts["prefer_owner_tuning"] = True  # Dedicated TV per Edem cabinet.
@@ -130,7 +132,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             for slot in list(self.managers):
                 if slot not in live_slots:
                     self.managers.pop(slot)[1].close()
-                self._end_cabin(slot)
+                    self._end_cabin(slot)
             self.routes = routes
 
     def _selected_guest_workers(self, home):
@@ -226,11 +228,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                         if not shared:
                             superseded = old_worker
                             protected.discard(old_worker)
-            worker = manager.start(cid, denial=denial, superseded=superseded,
-                                   protected=protected, count_denial=False)
-            if worker is None and not dedicated:
-                manager.record_capacity_denial(None)
-                return None, []
+            worker = self.start_home(manager, cid, denial=denial, superseded=superseded,
+                                     protected=protected, count_denial=False)
             # A new selection can bypass a busy home source with an already
             # playable reserve. Keep the existing tuning if there is none.
             require_ready = worker is None and (tuning is None or retuning or not tuning.mux.history)
@@ -308,6 +307,9 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 unavailable[slot] = {"state": "ISOLATED_CABINET"}
                 continue
             manager = route[0]
+            if self._same_subscription(owner, manager):
+                unavailable[slot] = {"state": "SAME_SUBSCRIPTION"}
+                continue
             matching_id = self._matching_channel_id(owner, manager, wanted)
             if matching_id is None:
                 unavailable[slot] = {"state": "NO_UNIQUE_CHANNEL_MATCH"}

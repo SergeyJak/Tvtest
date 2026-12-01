@@ -224,8 +224,8 @@ class ProfileStore:
         slots = [row.get("slot") for row in rows]
         if slots != list(PROFILE_SLOTS) and not (allow_legacy and slots in ([1, 2, 3], [1, 2, 3, 4])):
             raise ProfileError("Некорректный файл профилей")
-        if any("max_streams" in row and (type(row["max_streams"]) is not int
-               or row["max_streams"] not in (1, 2)) for row in rows):
+        if any(field in row and (type(row[field]) is not int or row[field] not in (1, 2))
+               for row in rows for field in ("max_streams", "max_requests")):
             raise ProfileError("Некорректный лимит потоков")
         return data
 
@@ -288,19 +288,23 @@ class ProfileStore:
                 "epg": base + "/epg.xml.gz" if configured and has_epg_source else None,
                 "legacy": slot == 1 and not row["source_url"],
                 "max_streams": row.get("max_streams"),
+                "max_requests": row.get("max_requests"),
                 "inherited_max_streams": (2 if (self.directory / "two-streams-per-cabinet.enabled").exists()
                                           else None if slot == 1 else 1),
             })
         return result
 
     def update(self, slot: int, name: str, playlist_url: str | None = None,
-               epg_url: str | None = None, *, max_streams: int | None = None) -> tuple[dict, bool]:
+               epg_url: str | None = None, *, max_streams: int | None = None,
+               max_requests: int | None = None) -> tuple[dict, bool]:
         if slot not in PROFILE_SLOTS:
             raise ProfileError("Профиль не найден")
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 50:
             raise ProfileError("Имя должно содержать от 1 до 50 символов")
         if max_streams is not None and (type(max_streams) is not int or max_streams not in (1, 2)):
             raise ProfileError("Допустимый лимит: 1 или 2 потока")
+        if max_requests is not None and (type(max_requests) is not int or max_requests not in (1, 2)):
+            raise ProfileError("Допустимый лимит: 1 или 2 HTTP-запроса")
         name = name.strip()
         if any(ord(char) < 32 for char in name):
             raise ProfileError("Некорректные символы в названии")
@@ -332,6 +336,8 @@ class ProfileStore:
             row["name"] = name
             if max_streams is not None:
                 row["max_streams"] = max_streams
+            if max_requests is not None:
+                row["max_requests"] = max_requests
             if new_source is not None:
                 atomic_private_write(self.snapshot_path(slot), playlist)
                 row["source_url"] = new_source

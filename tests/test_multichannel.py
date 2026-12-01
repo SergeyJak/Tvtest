@@ -18,6 +18,26 @@ import iptv_multi as multi
 
 
 class UpstreamSlotsTests(unittest.TestCase):
+    def test_segment_slow_excludes_slot_wait_but_counts_transfer(self):
+        clock = [0.0]
+        slots = Mock()
+        def acquire(**kwargs):
+            clock[0] += 5
+            return True
+
+        slots.acquire.side_effect = acquire
+        gateway = multi.Gateway("https://example.test/live", upstream_slots=slots)
+        manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts"
+        def segment(url, *args):
+            clock[0] += 2 if url.endswith("/b.ts") else 0.1
+            return b"video"
+
+        with patch("iptv_gateway.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("iptv_gateway.media_manifest", return_value=(manifest, gateway._url)), \
+             patch("iptv_gateway.fetch_segment", side_effect=segment):
+            gateway.cycle()
+        self.assertEqual(gateway.slow_segments, 1)
+
     def test_resize_drains_existing_permits_before_admitting_new_workers(self):
         from iptv_multi import UpstreamSlots
         slots = UpstreamSlots(2)
@@ -500,25 +520,111 @@ class MultiChannelTests(unittest.TestCase):
         self.manager.sweep()
         self.assertIn(first.id, self.manager.active)
 
-    def test_denied_retune_preserves_both_viewers_while_over_limit(self):
-        a, b = self.channels
-        c, = multi.channels_from_entries([("C", "", "https://example.test/c")])
-        self.manager.set_channels([a, b, c])
-        first, second = self.manager.start(a.id), self.manager.start(b.id)
-        self.manager.set_max_streams(1)
-        denial = {}
-        self.assertIsNone(self.manager.start(c.id, superseded=first, protected={second}, denial=denial))
-        self.assertEqual(denial["max_streams"], 1)
-        self.assertEqual(self.manager.active, {a.id: first, b.id: second})
-        self.assertFalse(first.gateway.stop.is_set())
-        self.assertFalse(second.gateway.stop.is_set())
-        second.accessed -= self.manager.idle_seconds + 1
-        self.assertIsNotNone(self.manager.start(c.id, superseded=first))
-        self.assertEqual(set(self.manager.active), {c.id})
+
+
+class SubscriptionAdmissionTests(unittest.TestCase):
+    def test_external_reserve_transfer_waits_for_donor_and_preserves_capacity(self):
+        channels = multi.channels_from_entries([
+            ("A", "", "https://example.test/a"), ("B", "", "https://example.test/b")])
+        gate = multi.UpstreamSlots(1)
+        donor = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        owner = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        entered, finish, successor_started = (threading.Event() for _ in range(3))
+        self.addCleanup(donor.close)
+        self.addCleanup(owner.close)
+        self.addCleanup(finish.set)
+
+        def run(gateway):
+            if gateway._url == channels[0].url:
+                entered.set()
+                finish.wait(5)
+            else:
+                successor_started.set()
+                gateway.stop.wait(5)
+
+        with patch.object(multi.Gateway, "run", run):
+            background = donor.start(channels[0].id, standby=True)
+            self.assertTrue(entered.wait(2))
+            with donor.lock, owner.lock:
+                successor = owner.start(channels[1].id, external_reserve=(donor, background))
+            self.assertIsNotNone(successor)
+            self.assertTrue(background.gateway.stop.is_set())
+            self.assertEqual(gate.in_use, 1)
+            self.assertNotIn(channels[0].id, donor.active)
+            self.assertFalse(successor_started.wait(0.2))
+            self.assertFalse(gate.acquire(timeout=0))
+            finish.set()
+            self.assertTrue(successor_started.wait(2))
+            self.assertEqual(gate.in_use, 1)
+
+    def test_closed_worker_keeps_subscription_permit_until_read_finishes(self):
+        channels = multi.channels_from_entries([
+            ("A", "", "https://example.test/a"), ("B", "", "https://example.test/b")])
+        gate = multi.UpstreamSlots(1)
+        entered, finish = threading.Event(), threading.Event()
+
+        def run(gateway):
+            entered.set()
+            finish.wait(3)
+
+        one = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        two = multi.MultiGateway(channels, Path("unused"), session_slots=gate)
+        try:
+            with patch.object(multi.Gateway, "run", run):
+                worker = one.start(channels[0].id)
+                self.assertIsNotNone(worker)
+                self.assertTrue(entered.wait(2))
+                worker.close()
+                self.assertIsNone(two.start(channels[1].id))
+                finish.set()
+                worker.worker.join(2)
+                self.assertFalse(worker.worker.is_alive())
+                self.assertIsNotNone(two.start(channels[1].id))
+        finally:
+            finish.set()
+            one.close()
+            two.close()
 
 
 class MultiChannelStartupTests(unittest.TestCase):
-    def test_saved_primary_limit_bounds_prewarm_and_keeps_first_alias(self):
+    def test_switch_preserves_viewers_when_over_subscription_limit(self):
+        channels = multi.channels_from_entries([(n, "", "http://example.test/" + n) for n in "ABC"])
+        slots = multi.UpstreamSlots(2)
+        manager = multi.MultiGateway(channels, Path("unused"), max_streams=2, session_slots=slots)
+        self.addCleanup(manager.close)
+        with patch.object(multi.Gateway, "run", lambda gw: gw.stop.wait(5)):
+            first, second = [manager.start(ch.id) for ch in channels[:2]]
+            slots.resize(1)
+            self.assertIsNone(manager.start(channels[2].id, superseded=first, protected={second}))
+            self.assertFalse(first.gateway.stop.is_set())
+            self.assertFalse(second.gateway.stop.is_set())
+            self.assertIs(manager.active[channels[0].id], first)
+
+    def test_switch_reserves_permit_until_old_read_finishes(self):
+        channels = multi.channels_from_entries([(n, "", "http://example.test/" + n) for n in "AB"])
+        slots = multi.UpstreamSlots(1)
+        manager = multi.MultiGateway(channels, Path("unused"), max_streams=2, session_slots=slots)
+        self.addCleanup(manager.close)
+        entered, finish, switched = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+        def run(gateway):
+            if gateway._url == channels[0].url:
+                entered.set()
+                finish.wait(5)
+            else:
+                switched.set()
+                gateway.stop.wait(5)
+        with patch.object(multi.Gateway, "run", run):
+            first = manager.start(channels[0].id)
+            self.assertTrue(entered.wait(2))
+            second = manager.start(channels[1].id, superseded=first)
+            self.assertIsNotNone(second)
+            self.assertFalse(switched.wait(0.35))
+            self.assertFalse(slots.acquire(timeout=0))
+            finish.set()
+            self.assertTrue(switched.wait(2))
+
+    def test_saved_stream_limit_bounds_prewarm_and_keeps_first_alias(self):
         from iptv_profiles import ProfileStore
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -529,7 +635,9 @@ class MultiChannelStartupTests(unittest.TestCase):
             store = ProfileStore(profiles, path, None, token)
             store.update(1, store.get(1)["name"], max_streams=1)
             def check_startup(manager, *args):
-                self.assertEqual(list(manager.active), [manager.order[0]])
+                self.assertEqual(list(manager.active), manager.order[:1])
+                self.assertEqual(manager.upstream_slots.limit, 1)
+                self.assertEqual(manager.session_slots.limit, 1)
                 self.assertTrue(manager.active[manager.order[0]].pinned)
                 self.assertEqual(manager.legacy_channel_id, manager.order[0])
             with patch.object(multi.Gateway, "run", lambda gw: gw.stop.wait(2)), \
@@ -554,31 +662,38 @@ class MultiChannelStartupTests(unittest.TestCase):
                      patch.object(multi, "ThreadingHTTPServer"), patch("builtins.print"):
                     self.assertEqual(multi.main(args), 0)
 
-    def test_replacement_waits_for_inflight_upstream_request(self):
+    def test_two_live_channels_share_one_upstream_request_slot(self):
         channels = multi.channels_from_entries([
             ("A", "", "http://example.test/a"), ("B", "", "http://example.test/b")])
-        manager = multi.MultiGateway(channels, Path("unused"), max_streams=1)
+        manager = multi.MultiGateway(channels, Path("unused"), max_streams=2)
+        manager.upstream_slots.resize(1)
         reading, release, replacement = threading.Event(), threading.Event(), threading.Event()
 
-        def fetch(url, timeout):
-            if url == channels[0].url:
-                reading.set()
-                release.wait(5)
-            else:
+        def manifest(url, timeout):
+            if url == channels[1].url:
                 replacement.set()
-            raise OSError("offline")
+            return "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nclip.ts", url
 
-        with patch("iptv_gateway.media_manifest", side_effect=fetch):
+        def segment(url, timeout, max_bytes):
+            reading.set()
+            release.wait(5)
+            return b"video"
+
+        with patch("iptv_gateway.media_manifest", side_effect=manifest), \
+             patch("iptv_gateway.fetch_segment", side_effect=segment):
             first = manager.start(channels[0].id)
             second = None
             try:
                 self.assertTrue(reading.wait(2))
-                first.accessed -= 25
                 second = manager.start(channels[1].id)
                 self.assertIsNotNone(second)
                 self.assertFalse(replacement.wait(0.2), "upstream requests overlapped")
+                status = json.loads(manager.status(include_standby=True))
+                self.assertEqual(status["upstream_requests_active"], 1)
+                self.assertEqual(status["upstream_requests_waiting"], 1)
                 release.set()
                 self.assertTrue(replacement.wait(2))
+                self.assertFalse(first.gateway.stop.is_set())
             finally:
                 manager.close()
                 release.set()
