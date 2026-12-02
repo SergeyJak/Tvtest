@@ -96,6 +96,9 @@ class Tuning:
     adaptive_started: float = 0.0
     adaptive_probe_until: float | None = None
     adaptive_bad_since: dict[int, float] = field(default_factory=dict)
+    retired_anonymous: dict = field(default_factory=dict, repr=False)
+    adaptive_waiting: bool = False
+    adaptive_first_upstream_at: float | None = None
 
     def note_player(self, player, now):
         if player is not None:
@@ -167,6 +170,7 @@ class ManifestSelection:
     playlist: bytes | None = None
     superseded: bool = False
     handoff_worker: ActiveStream | None = None
+    admission_pending: bool = False
 
 
 class ProfileRegistry:
@@ -526,7 +530,7 @@ class ProfileRegistry:
                 return None  # Native HLS mode.
             mux, candidates = selection
             if mux is None:
-                return ManifestSelection()  # All usable slots are busy.
+                return ManifestSelection(superseded=candidates is None)
             tuning = self.tunings[mux.home_slot]
             worker = dict(candidates).get(mux.home_slot)
             playlist = self.publish_failover(mux, token, request=tuning, player=player)
@@ -546,7 +550,8 @@ class ProfileRegistry:
         handoff = next((w for w in candidates if w.wait_for is not None), None)
         if any(w.upstream_started_at is not None for w in candidates):
             handoff = None
-        return ManifestSelection(tuning, None, playlist, handoff_worker=handoff)
+        return ManifestSelection(tuning, None, playlist, handoff_worker=handoff,
+                                 admission_pending=tuning.adaptive_waiting)
 
     def _failover_enabled(self):
         return not self.closed and not (self.store.directory / "multicdn.disabled").exists()
@@ -984,9 +989,17 @@ class ProfileRegistry:
             home = tuning.mux.home_slot
             if self.tunings.get(home) is not tuning:
                 return True, {}
+            if timed_out and self.adaptive_pool is not None:
+                context = self.adaptive_pool.admission_timeout(tuning)
+                if context:
+                    return False, context
             if timed_out and tuning.manager.telemetry is not None:
                 now = time.monotonic()
-                return False, tuning.diagnostics(self._guest_usage(home, now), now)
+                context = tuning.diagnostics(self._guest_usage(home, now), now)
+                if self.adaptive_pool is not None:
+                    context.update(self.adaptive_pool.snapshot(home, tuning.manager,
+                                   tuning.manager.channels[tuning.mux.channel_id], tuning))
+                return False, context
             return False, {}
 
     def _guest_usage(self, home, now):

@@ -55,6 +55,118 @@ class AdaptivePool:
             if cid is not None:
                 yield slot, manager, cid
 
+    def snapshot(self, home, owner, wanted, tuning=None):
+        """Explain admission across every configured allocation, not only home.
+
+        Shared subscription counters are counted once. Never expose source
+        URLs, tokens, viewer identifiers, or provider channel IDs.
+        """
+        reg = self.registry
+        rows = reg.store.all()
+        managers = {row["slot"]: reg.routes[row["token"]][0] for row in rows
+                    if row["token"] in reg.routes}
+        leased = {w for other in reg.tunings.values() if other is not tuning
+                  for _, w in other.sources.values()}
+        groups = {}
+        local = {}
+        for slot, manager in managers.items():
+            with manager.lock:
+                gate = manager.session_slots
+                draining = sum(w.owns_session for w in manager.draining_reserves)
+                local[slot] = (len(manager.active), manager.max_streams, draining)
+                key = gate if gate is not None else manager
+                if key not in groups:
+                    if gate is not None:
+                        with gate.condition:
+                            used, limit = gate.in_use, gate.limit
+                    else:
+                        used, limit = len(manager.active), manager.max_streams
+                    groups[key] = {"used": used, "limit": limit, "draining": 0, "slots": []}
+                groups[key]["draining"] += draining
+                groups[key]["slots"].append(slot)
+        slots = {}
+        for row in rows:
+            slot = row["slot"]
+            manager = managers.get(slot)
+            if manager is None:
+                slots[str(slot)] = {"state": "NOT_CONFIGURED"}
+                continue
+            active, local_limit, draining = local[slot]
+            group = groups[manager.session_slots if manager.session_slots is not None else manager]
+            info = {"active_count": active, "max_streams": local_limit,
+                    "subscription_active": group["used"],
+                    "subscription_limit": group["limit"],
+                    "subscription_draining": group["draining"],
+                    "subscription_slots": group["slots"]}
+            cid = wanted.id if manager is owner else reg._matching_channel_id(owner, manager, wanted)
+            if cid is None:
+                state = "NO_UNIQUE_CHANNEL_MATCH"
+            elif tuning is not None and slot in tuning.sources:
+                state = "LEASED_FOR_REQUEST"
+            elif tuning is not None and any(reg._same_subscription(manager, other)
+                                           for other, _ in tuning.sources.values()):
+                state = "SAME_SUBSCRIPTION"
+            elif manager.stop.is_set():
+                state = "MANAGER_STOPPED"
+            elif tuning is not None and tuning.reserve_retry_after.get(slot, 0) > time.monotonic():
+                state = "RESERVE_COOLDOWN"
+            else:
+                with manager.lock:
+                    worker = manager.active.get(cid)
+                    if worker is not None and (worker in leased or not worker.standby
+                                               or worker.pinned or worker.pending_requests):
+                        state = "CHANNEL_IN_USE"
+                    elif worker is not None and not worker.gateway.stop.is_set() and not worker.finished.is_set():
+                        state = "AVAILABLE"
+                    elif worker is not None:
+                        state = "DRAINING"
+                    elif active >= local_limit:
+                        state = "LOCAL_STREAM_LIMIT"
+                    elif group["used"] < group["limit"]:
+                        state = "AVAILABLE"
+                    elif group["used"] == group["limit"] and group["draining"]:
+                        state = "DRAINING"
+                    else:
+                        state = "SUBSCRIPTION_STREAM_LIMIT"
+            slots[str(slot)] = {**info, "state": state}
+        return {"pool_capacity": sum(g["limit"] for g in groups.values()),
+                "pool_active_permits": sum(g["used"] for g in groups.values()),
+                "pool_draining": sum(g["draining"] for g in groups.values()),
+                "pool_slots": slots}
+
+    def _denial(self, owner, wanted, denial, reason, tuning=None):
+        owner.record_capacity_denial(denial)
+        if denial is not None:
+            denial.update(admission_reason=reason,
+                          **self.snapshot(owner.profile_slot, owner, wanted, tuning))
+
+    def admission_timeout(self, tuning):
+        workers = [worker for _, worker in tuning.sources.values()]
+        handoff_pending = (bool(workers) and tuning.adaptive_first_upstream_at is None
+                           and all(w.wait_for is not None and w.upstream_started_at is None
+                                   for w in workers))
+        if not (tuning.adaptive_waiting or handoff_pending):
+            return None
+        owner = tuning.manager
+        context = {"admission_reason": "POOL_ADMISSION_TIMEOUT"}
+        owner.record_capacity_denial(context if owner.telemetry else None)
+        if owner.telemetry:
+            context.update(self.snapshot(tuning.mux.home_slot, owner,
+                                         owner.channels[tuning.mux.channel_id], tuning))
+        return context
+
+    @staticmethod
+    def _can_retire(other, owner, player, now):
+        others = [p for p, seen in other.players.items()
+                  if p != player and now - seen < SESSION_IDLE_SECONDS]
+        if not others:
+            return True
+        # A one-output cabinet has a single anonymous playback allocation.
+        # Legacy IP/UA signatures can change during retune; never interpret
+        # that as a second logical TV. Distinct explicit IDs stay protected.
+        return (owner.max_streams == 1 and isinstance(player, tuple)
+                and all(isinstance(p, tuple) for p in others))
+
     def _open(self, tuning, slot, manager, cid):
         reg = self.registry
         # A worker cannot be leased by two independent viewer timelines.
@@ -64,10 +176,15 @@ class AdaptivePool:
         with manager.lock:
             manager.sweep_locked()
             existing = manager.active.get(cid)
-            if existing is not None and (existing in leased or not existing.standby
-                    or existing.pinned or existing.pending_requests or existing.gateway.stop.is_set()
-                    or existing.finished.is_set()):
-                return False
+            if existing is not None:
+                if existing in leased or not existing.standby or existing.pinned or existing.pending_requests:
+                    return False
+                if existing.gateway.stop.is_set() or existing.finished.is_set():
+                    # A dead unleased standby is not an occupied logical TV.
+                    # Preserve its permit until the last upstream read drains.
+                    manager.draining_reserves.add(existing)
+                    existing.close()
+                    del manager.active[cid]
             worker = manager.start(cid, standby=True, count_denial=False)
             if worker is None:
                 return False
@@ -75,10 +192,12 @@ class AdaptivePool:
             tuning.unavailable.pop(slot, None)
             return True
 
-    def _fill(self, tuning, limit, now):
+    def _fill(self, tuning, limit, now, waiting_subscriptions):
         for slot, manager, cid in self._options(tuning, now):
             if len(tuning.sources) >= limit:
                 break
+            if tuning.sources and manager.upstream_slots in waiting_subscriptions:
+                continue
             self._open(tuning, slot, manager, cid)
 
     @staticmethod
@@ -129,10 +248,24 @@ class AdaptivePool:
                 with manager.lock:
                     worker.accessed = now
         limit = PROBE_LIMIT if tuning.adaptive_probe_until is None or now < tuning.adaptive_probe_until else STEADY_LIMIT
-        self._fill(tuning, limit, now)
-        if not tuning.sources and (admitting or tuning.mux.history):
+        # Give a waiting primary admission precedence over replenishing
+        # someone else's optional reserve. No sleep under the registry lock.
+        waiting_subscriptions = {
+            manager.upstream_slots
+            for other in self.registry.tunings.values()
+            if other is not tuning and other.adaptive_waiting and not other.sources
+            for _, manager, _ in self._options(other, now)
+        }
+        self._fill(tuning, limit, now, waiting_subscriptions)
+        if not tuning.sources and (admitting or tuning.adaptive_waiting or tuning.mux.history):
             if self._reclaim_one(tuning, now):
-                self._fill(tuning, limit, now)
+                self._fill(tuning, limit, now, waiting_subscriptions)
+        if tuning.sources:
+            tuning.adaptive_waiting = False
+            started = [w.upstream_started_at for _, w in tuning.sources.values()
+                       if w.upstream_started_at is not None]
+            if started and tuning.adaptive_first_upstream_at is None:
+                tuning.adaptive_first_upstream_at = min(started)
 
     def _settle(self, tuning, now):
         mux = tuning.mux
@@ -197,9 +330,8 @@ class AdaptivePool:
         # device's viewing session. Only an explicit retune may retire its own.
         retiring = []
         if current is not None:
-            if any(p != player and now - seen < SESSION_IDLE_SECONDS
-                   for p, seen in current.players.items()):
-                owner.record_capacity_denial(denial)
+            if not self._can_retire(current, owner, player, now):
+                self._denial(owner, wanted, denial, "LOGICAL_OUTPUT_LIMIT")
                 return None, []
             retiring.append(key)
         if isinstance(key, tuple):
@@ -208,12 +340,22 @@ class AdaptivePool:
             for k, other in cabin:
                 if ((isinstance(player, str) and player in other.players)
                         or owner.max_streams == 1):
-                    if not any(p != player and now - seen < SESSION_IDLE_SECONDS
-                               for p, seen in other.players.items()):
+                    if self._can_retire(other, owner, player, now):
                         retiring.append(k)
             if sum(k not in retiring for k, _ in cabin) >= owner.max_streams:
-                owner.record_capacity_denial(denial)
+                self._denial(owner, wanted, denial, "LOGICAL_OUTPUT_LIMIT")
                 return None, []
+        retired = {}
+        if owner.max_streams == 1 and isinstance(player, tuple):
+            for old_key in retiring:
+                old = reg.tunings[old_key]
+                retired.update((pair, expiry) for pair, expiry in old.retired_anonymous.items()
+                               if expiry > now)
+                if (wanted.id, player) in retired:
+                    return None, None  # Late manifest for a superseded anonymous selection.
+                for signature, seen in old.players.items():
+                    if isinstance(signature, tuple) and signature != player and now - seen < SESSION_IDLE_SECONDS:
+                        retired[old.mux.channel_id, signature] = now + owner.switch_grace
         for old_key in retiring:
             reg._end_tuning(old_key)
 
@@ -238,14 +380,23 @@ class AdaptivePool:
         checkpoint = saved if resuming else checkpoint_type(cid, secrets.token_bytes(32))
         tuning = (tuning_type(mux, owner, checkpoint, player_limit=32)
                   if isinstance(key, tuple) else tuning_type(mux, owner, checkpoint))
+        tuning.retired_anonymous = retired
         tuning.adaptive_started = now
         tuning.note_player(player, now)
         reg.tunings[key] = tuning
         self.refresh(tuning, now, admitting=True)
         if not tuning.sources:
-            reg.tunings.pop(key, None)
-            owner.record_capacity_denial(denial)
-            return None, []
+            state = self.snapshot(home, owner, wanted, tuning)
+            # If a compatible permit is draining (or became free between
+            # the scan and the snapshot), keep this selection alive. The
+            # manifest polling loop retries admission without blocking
+            # other cabinets or exceeding the provider's permit limit.
+            tuning.adaptive_waiting = any(item["state"] in ("DRAINING", "AVAILABLE")
+                                          for item in state["pool_slots"].values())
+            if not tuning.adaptive_waiting:
+                reg.tunings.pop(key, None)
+                self._denial(owner, wanted, denial, "POOL_EXHAUSTED", tuning)
+                return None, []
         if not new_mux:
             mux.restart_session(now)
         checkpoint.reserve(reg._checkpoint_path(key), mux.next_sequence)

@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from iptv_multi import MultiGateway, channels_from_text, make_multi_handler
 from iptv_profiles import ProfileStore, ProfileError
@@ -1349,6 +1349,177 @@ class ThreeCabinetTests(unittest.TestCase):
             self.store.update(slot, f"TV {slot}", max_streams=1)
             self.registry.resolve(tokens[slot])
         return tokens, managers
+
+    def check_adaptive_seven_slots_and_legacy_retune(self, multi):
+        tokens, managers = self.adaptive_setup(multi)
+        tokens[5] = self.configure_backup(5)
+        managers[5] = self.registry.resolve(tokens[5])[0]
+        for slot, limit in ((1, 1), (2, 2), (3, 2), (4, 1), (5, 1)):
+            self.store.update(slot, self.store.get(slot)["name"], max_streams=limit)
+            self.registry.resolve(tokens[slot])
+        self.assertEqual(sum(m.session_slots.limit for m in managers.values()), 7)
+        owner = managers[1]
+        first, second = owner.order
+        legacy = ("127.0.0.1", "first-UA")
+        mux, sources = self.registry.failover_for(tokens[1], first, player=legacy)
+        self.assertEqual(len(sources), 3)
+        for _, worker in sources:
+            self.fill_cache(worker, "old")
+        self.assertIsNotNone(self.registry.publish_failover(mux, tokens[1], player=legacy))
+        # One logical output: a changed anonymous signature during a retune
+        # must not reject the selection before scanning physical capacity.
+        next_mux, new_sources = self.registry.failover_for(
+            tokens[1], second, player=("127.0.0.1", "second-UA"))
+        self.assertIsNotNone(next_mux)
+        self.assertNotEqual(next_mux, mux)
+        self.assertTrue(new_sources)
+        for _, worker in new_sources:
+            self.fill_cache(worker, "new")
+        self.assertIsNotNone(self.registry.publish_failover(next_mux, tokens[1]))
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is next_mux)
+        stale = self.registry.begin_manifest(tokens[1], first, legacy)
+        self.assertTrue(stale.superseded)
+        self.assertFalse(tuning.ended.is_set())
+        self.assertIsNotNone(self.registry.publish_failover(next_mux, tokens[1]))
+        pool = self.registry.adaptive_pool.snapshot(1, owner, owner.channels[second], tuning)
+        self.assertEqual(pool["pool_capacity"], 7)
+        self.assertEqual(set(pool["pool_slots"]), set("12345"))
+        # Explicit independent devices must not be silently evicted.
+        tuning.note_player("known-tv", time.monotonic())
+        denial = {}
+        denied, _ = self.registry.failover_for(tokens[1], first, player="different-tv", denial=denial)
+        self.assertIsNone(denied)
+        self.assertEqual(denial["admission_reason"], "LOGICAL_OUTPUT_LIMIT")
+        self.assertEqual(denial["pool_capacity"], 7)
+        self.assertFalse(next_mux.source_stream.gateway.stop.is_set())
+
+    def test_adaptive_seven_slots_legacy_retune_default(self):
+        self.check_adaptive_seven_slots_and_legacy_retune(False)
+
+    def test_adaptive_seven_slots_legacy_retune_multi_output(self):
+        self.check_adaptive_seven_slots_and_legacy_retune(True)
+
+    def test_adaptive_scans_last_cabinets_before_rejecting(self):
+        tokens, managers = self.adaptive_setup(True)
+        tokens[5] = self.configure_backup(5)
+        managers[5] = self.registry.resolve(tokens[5])[0]
+        first, second = managers[1].order
+        for slot in (1, 2, 3):
+            worker = managers[slot].start(first, pinned=True)
+            self.assertIsNotNone(worker)
+        mux, sources = self.registry.failover_for(tokens[1], second, player="parents")
+        self.assertIsNotNone(mux)
+        self.assertEqual(set(dict(sources)), {4, 5})
+        for _, worker in sources:
+            self.fill_cache(worker, "free")
+        self.assertEqual(self.fetch_manifest(tokens[1], second, "parents")[0], 200)
+
+    def check_adaptive_shared_drain_wait(self, multi, expire=False):
+        from iptv_profiles import atomic_private_write
+        atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
+        (self.store.directory / "adaptive-cdn.enabled").touch()
+        if multi:
+            (self.store.directory / "multi-output-1.enabled").touch()
+        first_only = "\n".join(PLAYLIST.splitlines()[:3]) + "\n"
+        with patch("iptv_profiles.download_playlist", side_effect=[PLAYLIST, first_only]):
+            main, _ = self.store.update(1, "Parents", "https://provider.example/main", max_streams=1)
+            alias, _ = self.store.update(4, "Alias", "https://provider.example/alias", max_streams=1)
+        with patch("iptv_profiles.download_playlist", return_value=first_only):
+            viewer, _ = self.store.update(2, "Viewer", "https://provider.example/two", max_streams=1)
+            self.store.update(3, "Spare", "https://provider.example/three", max_streams=1)
+        self.reopen_gateway()
+        owner = self.registry.resolve(main["token"])[0]
+        neighbor = self.registry.resolve(alias["token"])[0]
+        owner.startup_wait = 0.3
+        if expire:
+            owner.timeout = 0.1
+            owner.telemetry = Mock()
+            owner.telemetry.viewer.return_value = "viewer"
+
+        first, second = owner.order
+        blocked, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def run(gateway):
+            if not blocked.is_set():
+                blocked.set()
+                release.wait(3)
+            else:
+                gateway.stop.wait(3)
+
+        with patch("iptv_multi.Gateway.run", run):
+            old = neighbor.start(first, standby=True)
+            self.assertIsNotNone(old)
+            self.assertTrue(blocked.wait(1))
+            self.registry._release_unused([(neighbor, old)])
+            self.assertEqual(owner.session_slots.in_use, 1)
+            url = f"{self.base}/{main['token']}/channel/{second}/index.m3u8"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(self.fetch_tv_url, url)
+                try:
+                    deadline = time.monotonic() + 1
+                    tuning = None
+                    while time.monotonic() < deadline:
+                        with self.registry.lock:
+                            tuning = next(iter(self.registry.tunings.values()), None)
+                            if tuning is not None and tuning.adaptive_waiting:
+                                break
+                        time.sleep(0.01)
+                    self.assertIsNotNone(tuning)
+                    self.assertTrue(tuning.adaptive_waiting)
+                    self.assertFalse(pending.done())
+                    time.sleep(0.4)
+                    self.assertFalse(pending.done())
+                    self.assertEqual(owner.session_slots.in_use, 1)
+                    self.assertNotIn(second, owner.active)
+                    if expire:
+                        status, body = pending.result(timeout=2)
+                        self.assertEqual(status, 503)
+                        self.assertIn("capacity", body)
+                        self.assertEqual(owner.stream_limit_denials, 1)
+                        self.assertEqual(owner.warmup_timeouts, 0)
+                        event = next(c for c in owner.telemetry.incident.call_args_list
+                                     if c.args[1] == "client_error")
+                        self.assertEqual(event.args[2], "HTTP_503_POOL_ADMISSION_TIMEOUT")
+                        self.assertEqual(event.kwargs["diagnostics"]["pool_slots"]["1"]["state"], "DRAINING")
+                        return
+                    # Slot 3 cannot serve the waiting channel. It must still be
+                    # usable to replenish an unrelated viewer's reserve.
+                    self.registry.failover_for(viewer["token"], first, player="viewer")
+                    with self.registry.lock:
+                        other = next(t for t in self.registry.tunings.values() if t.mux.home_slot == 2)
+                        self.registry.adaptive_pool._drop(other, 3, "WORKER_STOPPED")
+                        self.registry.adaptive_pool.refresh(other, time.monotonic())
+                        self.assertIn(3, other.sources)
+                    release.set()
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        with owner.lock:
+                            worker = owner.active.get(second)
+                            if worker is not None:
+                                self.fill_cache(worker, "next")
+                                break
+                        time.sleep(0.005)
+                    else:
+                        self.fail("Released shared permit was not admitted")
+                    status, manifest = pending.result(timeout=2)
+                    self.assertEqual(status, 200)
+                    self.assertIn(f"/channel/{second}/segment/", manifest)
+                    self.assertLessEqual(owner.session_slots.in_use, owner.session_slots.limit)
+                finally:
+                    release.set()
+
+    def test_adaptive_shared_drain_wait_default(self):
+        self.check_adaptive_shared_drain_wait(False)
+
+    def test_adaptive_shared_drain_wait_multi_output(self):
+        self.check_adaptive_shared_drain_wait(True)
+
+    def test_adaptive_admission_timeout(self):
+        self.check_adaptive_shared_drain_wait(False, expire=True)
+
+    def test_multi_output_adaptive_admission_timeout(self):
+        self.check_adaptive_shared_drain_wait(True, expire=True)
 
     def check_adaptive_race_and_reclaim(self, multi):
         tokens, managers = self.adaptive_setup(multi)
