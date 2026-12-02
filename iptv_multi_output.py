@@ -160,7 +160,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 return None  # Native HLS mode.
             mux, candidates = selection
             if mux is None:
-                return ManifestSelection()  # All usable slots are busy.
+                return ManifestSelection(superseded=candidates is None)
             tuning = self.tunings[self._session_key(mux.home_slot, mux.channel_id)]
             worker = dict(candidates).get(mux.home_slot)
             playlist = self.publish_failover(mux, token, request=tuning, player=player)
@@ -425,6 +425,10 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             home = tuning.mux.home_slot
             if self.tunings.get(self._session_key(home, tuning.mux.channel_id)) is not tuning:
                 return True, {}
+            if timed_out and self.adaptive_pool is not None:
+                context = self.adaptive_pool.admission_timeout(tuning)
+                if context:
+                    return False, context
             if timed_out and tuning.manager.telemetry is not None:
                 now = time.monotonic()
                 context = tuning.diagnostics(self._guest_usage(home, now, exclude_channel=tuning.mux.channel_id), now)

@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from iptv_multi import MultiGateway, channels_from_text, make_multi_handler
 from iptv_profiles import ProfileStore, ProfileError
@@ -1377,6 +1377,10 @@ class ThreeCabinetTests(unittest.TestCase):
             self.fill_cache(worker, "new")
         self.assertIsNotNone(self.registry.publish_failover(next_mux, tokens[1]))
         tuning = next(t for t in self.registry.tunings.values() if t.mux is next_mux)
+        stale = self.registry.begin_manifest(tokens[1], first, legacy)
+        self.assertTrue(stale.superseded)
+        self.assertFalse(tuning.ended.is_set())
+        self.assertIsNotNone(self.registry.publish_failover(next_mux, tokens[1]))
         pool = self.registry.adaptive_pool.snapshot(1, owner, owner.channels[second], tuning)
         self.assertEqual(pool["pool_capacity"], 7)
         self.assertEqual(set(pool["pool_slots"]), set("12345"))
@@ -1410,7 +1414,7 @@ class ThreeCabinetTests(unittest.TestCase):
             self.fill_cache(worker, "free")
         self.assertEqual(self.fetch_manifest(tokens[1], second, "parents")[0], 200)
 
-    def check_adaptive_shared_drain_wait(self, multi):
+    def check_adaptive_shared_drain_wait(self, multi, expire=False):
         from iptv_profiles import atomic_private_write
         atomic_private_write(self.store.directory / "shared-subscriptions.json", "[[1, 4]]")
         (self.store.directory / "adaptive-cdn.enabled").touch()
@@ -1420,10 +1424,18 @@ class ThreeCabinetTests(unittest.TestCase):
         with patch("iptv_profiles.download_playlist", side_effect=[PLAYLIST, first_only]):
             main, _ = self.store.update(1, "Parents", "https://provider.example/main", max_streams=1)
             alias, _ = self.store.update(4, "Alias", "https://provider.example/alias", max_streams=1)
+        with patch("iptv_profiles.download_playlist", return_value=first_only):
+            viewer, _ = self.store.update(2, "Viewer", "https://provider.example/two", max_streams=1)
+            self.store.update(3, "Spare", "https://provider.example/three", max_streams=1)
         self.reopen_gateway()
         owner = self.registry.resolve(main["token"])[0]
         neighbor = self.registry.resolve(alias["token"])[0]
         owner.startup_wait = 0.3
+        if expire:
+            owner.timeout = 0.1
+            owner.telemetry = Mock()
+            owner.telemetry.viewer.return_value = "viewer"
+
         first, second = owner.order
         blocked, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
@@ -1460,6 +1472,25 @@ class ThreeCabinetTests(unittest.TestCase):
                     self.assertFalse(pending.done())
                     self.assertEqual(owner.session_slots.in_use, 1)
                     self.assertNotIn(second, owner.active)
+                    if expire:
+                        status, body = pending.result(timeout=2)
+                        self.assertEqual(status, 503)
+                        self.assertIn("capacity", body)
+                        self.assertEqual(owner.stream_limit_denials, 1)
+                        self.assertEqual(owner.warmup_timeouts, 0)
+                        event = next(c for c in owner.telemetry.incident.call_args_list
+                                     if c.args[1] == "client_error")
+                        self.assertEqual(event.args[2], "HTTP_503_POOL_ADMISSION_TIMEOUT")
+                        self.assertEqual(event.kwargs["diagnostics"]["pool_slots"]["1"]["state"], "DRAINING")
+                        return
+                    # Slot 3 cannot serve the waiting channel. It must still be
+                    # usable to replenish an unrelated viewer's reserve.
+                    self.registry.failover_for(viewer["token"], first, player="viewer")
+                    with self.registry.lock:
+                        other = next(t for t in self.registry.tunings.values() if t.mux.home_slot == 2)
+                        self.registry.adaptive_pool._drop(other, 3, "WORKER_STOPPED")
+                        self.registry.adaptive_pool.refresh(other, time.monotonic())
+                        self.assertIn(3, other.sources)
                     release.set()
                     deadline = time.monotonic() + 2
                     while time.monotonic() < deadline:
@@ -1483,6 +1514,12 @@ class ThreeCabinetTests(unittest.TestCase):
 
     def test_adaptive_shared_drain_wait_multi_output(self):
         self.check_adaptive_shared_drain_wait(True)
+
+    def test_adaptive_admission_timeout(self):
+        self.check_adaptive_shared_drain_wait(False, expire=True)
+
+    def test_multi_output_adaptive_admission_timeout(self):
+        self.check_adaptive_shared_drain_wait(True, expire=True)
 
     def check_adaptive_race_and_reclaim(self, multi):
         tokens, managers = self.adaptive_setup(multi)

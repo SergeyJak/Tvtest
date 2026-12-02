@@ -140,6 +140,21 @@ class AdaptivePool:
             denial.update(admission_reason=reason,
                           **self.snapshot(owner.profile_slot, owner, wanted, tuning))
 
+    def admission_timeout(self, tuning):
+        workers = [worker for _, worker in tuning.sources.values()]
+        handoff_pending = (bool(workers) and tuning.adaptive_first_upstream_at is None
+                           and all(w.wait_for is not None and w.upstream_started_at is None
+                                   for w in workers))
+        if not (tuning.adaptive_waiting or handoff_pending):
+            return None
+        owner = tuning.manager
+        context = {"admission_reason": "POOL_ADMISSION_TIMEOUT"}
+        owner.record_capacity_denial(context if owner.telemetry else None)
+        if owner.telemetry:
+            context.update(self.snapshot(tuning.mux.home_slot, owner,
+                                         owner.channels[tuning.mux.channel_id], tuning))
+        return context
+
     @staticmethod
     def _can_retire(other, owner, player, now):
         others = [p for p, seen in other.players.items()
@@ -177,10 +192,12 @@ class AdaptivePool:
             tuning.unavailable.pop(slot, None)
             return True
 
-    def _fill(self, tuning, limit, now):
+    def _fill(self, tuning, limit, now, waiting_subscriptions):
         for slot, manager, cid in self._options(tuning, now):
             if len(tuning.sources) >= limit:
                 break
+            if tuning.sources and manager.upstream_slots in waiting_subscriptions:
+                continue
             self._open(tuning, slot, manager, cid)
 
     @staticmethod
@@ -233,14 +250,16 @@ class AdaptivePool:
         limit = PROBE_LIMIT if tuning.adaptive_probe_until is None or now < tuning.adaptive_probe_until else STEADY_LIMIT
         # Give a waiting primary admission precedence over replenishing
         # someone else's optional reserve. No sleep under the registry lock.
-        waiting_elsewhere = any(other is not tuning and not other.sources
-                                and other.adaptive_waiting
-                                for other in self.registry.tunings.values())
-        if not tuning.sources or not waiting_elsewhere:
-            self._fill(tuning, limit, now)
+        waiting_subscriptions = {
+            manager.upstream_slots
+            for other in self.registry.tunings.values()
+            if other is not tuning and other.adaptive_waiting and not other.sources
+            for _, manager, _ in self._options(other, now)
+        }
+        self._fill(tuning, limit, now, waiting_subscriptions)
         if not tuning.sources and (admitting or tuning.adaptive_waiting or tuning.mux.history):
             if self._reclaim_one(tuning, now):
-                self._fill(tuning, limit, now)
+                self._fill(tuning, limit, now, waiting_subscriptions)
         if tuning.sources:
             tuning.adaptive_waiting = False
             started = [w.upstream_started_at for _, w in tuning.sources.values()
@@ -326,6 +345,17 @@ class AdaptivePool:
             if sum(k not in retiring for k, _ in cabin) >= owner.max_streams:
                 self._denial(owner, wanted, denial, "LOGICAL_OUTPUT_LIMIT")
                 return None, []
+        retired = {}
+        if owner.max_streams == 1 and isinstance(player, tuple):
+            for old_key in retiring:
+                old = reg.tunings[old_key]
+                retired.update((pair, expiry) for pair, expiry in old.retired_anonymous.items()
+                               if expiry > now)
+                if (wanted.id, player) in retired:
+                    return None, None  # Late manifest for a superseded anonymous selection.
+                for signature, seen in old.players.items():
+                    if isinstance(signature, tuple) and signature != player and now - seen < SESSION_IDLE_SECONDS:
+                        retired[old.mux.channel_id, signature] = now + owner.switch_grace
         for old_key in retiring:
             reg._end_tuning(old_key)
 
@@ -350,6 +380,7 @@ class AdaptivePool:
         checkpoint = saved if resuming else checkpoint_type(cid, secrets.token_bytes(32))
         tuning = (tuning_type(mux, owner, checkpoint, player_limit=32)
                   if isinstance(key, tuple) else tuning_type(mux, owner, checkpoint))
+        tuning.retired_anonymous = retired
         tuning.adaptive_started = now
         tuning.note_player(player, now)
         reg.tunings[key] = tuning

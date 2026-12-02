@@ -756,8 +756,9 @@ def make_multi_handler(manager: MultiGateway, token: str,
                         raw = playlist()
                     replaced, context = (profile_registry.finish_manifest(tuning, timed_out=raw is None)
                                          if tuning is not None else (cancelled.is_set(), {}))
+                    admission_timeout = context.get("admission_reason") == "POOL_ADMISSION_TIMEOUT"
                     with request_manager.lock:
-                        if waited and not replaced:
+                        if waited and not replaced and not admission_timeout:
                             if raw is not None:
                                 request_manager.warmup_successes += 1
                             else:
@@ -769,6 +770,10 @@ def make_multi_handler(manager: MultiGateway, token: str,
                             stream.accessed = time.monotonic()
                 if replaced:
                     return self.respond(409, b"Channel selection changed", "text/plain", head)
+                if admission_timeout:
+                    self.track_client_failure(cid, "POOL_ADMISSION_TIMEOUT", 503, "manifest", context)
+                    return self.respond(503, b"Timed out waiting for stream capacity",
+                                        "text/plain", head, {"Retry-After": "2"})
                 if raw is None:
                     self.track_client_failure(cid, "MANIFEST_WARMUP", 503, "manifest")
                     if request_manager.telemetry is not None and not head:

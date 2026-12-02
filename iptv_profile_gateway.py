@@ -96,6 +96,7 @@ class Tuning:
     adaptive_started: float = 0.0
     adaptive_probe_until: float | None = None
     adaptive_bad_since: dict[int, float] = field(default_factory=dict)
+    retired_anonymous: dict = field(default_factory=dict, repr=False)
     adaptive_waiting: bool = False
     adaptive_first_upstream_at: float | None = None
 
@@ -529,7 +530,7 @@ class ProfileRegistry:
                 return None  # Native HLS mode.
             mux, candidates = selection
             if mux is None:
-                return ManifestSelection()  # All usable slots are busy.
+                return ManifestSelection(superseded=candidates is None)
             tuning = self.tunings[mux.home_slot]
             worker = dict(candidates).get(mux.home_slot)
             playlist = self.publish_failover(mux, token, request=tuning, player=player)
@@ -988,6 +989,10 @@ class ProfileRegistry:
             home = tuning.mux.home_slot
             if self.tunings.get(home) is not tuning:
                 return True, {}
+            if timed_out and self.adaptive_pool is not None:
+                context = self.adaptive_pool.admission_timeout(tuning)
+                if context:
+                    return False, context
             if timed_out and tuning.manager.telemetry is not None:
                 now = time.monotonic()
                 context = tuning.diagnostics(self._guest_usage(home, now), now)
