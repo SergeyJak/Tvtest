@@ -427,7 +427,11 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                 return True, {}
             if timed_out and tuning.manager.telemetry is not None:
                 now = time.monotonic()
-                return False, tuning.diagnostics(self._guest_usage(home, now, exclude_channel=tuning.mux.channel_id), now)
+                context = tuning.diagnostics(self._guest_usage(home, now, exclude_channel=tuning.mux.channel_id), now)
+                if self.adaptive_pool is not None:
+                    context.update(self.adaptive_pool.snapshot(home, tuning.manager,
+                                   tuning.manager.channels[tuning.mux.channel_id], tuning))
+                return False, context
             return False, {}
 
     def _guest_usage(self, home, now, *, exclude_channel=None):
