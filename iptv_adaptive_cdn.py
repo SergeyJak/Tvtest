@@ -250,8 +250,15 @@ class AdaptivePool:
         # Oldest lack of video progress first; ties prefer sacrificing the
         # lower-quality candidate rather than the one with more usable data.
         age, _, slot = min(stalled, key=lambda row: (-row[0], row[1]))
-        _, worker = tuning.sources[slot]
-        tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
+        failed_manager, worker = tuning.sources[slot]
+        # All aliases of the failed subscription share the same cooldown.
+        # Otherwise dropping cabinet 1 would immediately admit cabinet 4
+        # on the very same provider key instead of trying an independent CDN.
+        reg = self.registry
+        for row in reg.store.all():
+            route = reg.routes.get(row["token"])
+            if route is not None and reg._same_subscription(failed_manager, route[0]):
+                tuning.reserve_retry_after[row["slot"]] = now + RETRY_SECONDS
         tuning.adaptive_startup_draining.append(worker)
         self._drop(tuning, slot, "STARTUP_NO_VIDEO_PROGRESS")
         tuning.adaptive_startup_rotations += 1
