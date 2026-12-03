@@ -99,6 +99,10 @@ class Tuning:
     retired_anonymous: dict = field(default_factory=dict, repr=False)
     adaptive_waiting: bool = False
     adaptive_first_upstream_at: float | None = None
+    adaptive_startup_draining: list = field(default_factory=list, repr=False)
+    adaptive_startup_rotations: int = 0
+    adaptive_last_rotation_at: float | None = None
+    adaptive_startup_events: list = field(default_factory=list)
 
     def note_player(self, player, now):
         if player is not None:
@@ -120,8 +124,11 @@ class Tuning:
                 "ready", "fresh", "age_seconds", "buffer_seconds",
                 "published_age_seconds", "published_sequence", "downloaded_sequence")}
             sources[slot]["other_guests"] = usage.get(slot, 0)
-        return {"selected_slot": mux.source_slot, "sources": sources,
-                "publish_age_seconds": round(now - mux.last_progress, 1) if mux.history else None}
+        result = {"selected_slot": mux.source_slot, "sources": sources,
+                  "publish_age_seconds": round(now - mux.last_progress, 1) if mux.history else None}
+        if self.adaptive_startup_events:
+            result["startup_probe_rotations"] = self.adaptive_startup_events[-5:]
+        return result
 
     def record_decision(self, telemetry, channel_key, usage, now):
         mux = self.mux

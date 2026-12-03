@@ -71,7 +71,7 @@ CREATE INDEX IF NOT EXISTS viewing_channel_time ON viewing_sessions(channel_id, 
 CREATE INDEX IF NOT EXISTS incident_recent ON incidents(occurred_at DESC);
 """
 KINDS = {"upstream_error", "segment_slow", "stream_stalled",
-         "stream_recovered", "client_error", "startup_timeout", "cdn_decision"}
+         "stream_recovered", "client_error", "startup_timeout", "cdn_decision", "cdn_probe_rotated"}
 
 
 def prepare_database(path: Path) -> None:

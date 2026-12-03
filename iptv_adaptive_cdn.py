@@ -13,6 +13,7 @@ from iptv_cdn_failover import FailoverMux, SESSION_IDLE_SECONDS
 PROBE_LIMIT = 3
 STEADY_LIMIT = 2
 PROBE_SECONDS = 12.0
+STARTUP_NO_PROGRESS_SECONDS = 10.0
 BAD_RESERVE_SECONDS = 25.0
 RETRY_SECONDS = 120.0
 
@@ -200,6 +201,79 @@ class AdaptivePool:
                 continue
             self._open(tuning, slot, manager, cid)
 
+    def _startup_limit(self, tuning, limit):
+        # A stopped worker may still be inside a provider request. Its
+        # physical permit stays occupied until it finishes. Count it against
+        # the race budget too, even when the replacement uses another account.
+        tuning.adaptive_startup_draining = [
+            worker for worker in tuning.adaptive_startup_draining
+            if not worker.finished.is_set()]
+        return max(0, limit - len(tuning.adaptive_startup_draining))
+
+    def _rotate_cold_probe(self, tuning, now, waiting_subscriptions):
+        """Replace only a failed, unpublished probe when an alternative is free."""
+        mux = tuning.mux
+        if mux.source_stream is not None or mux.history or mux.source_slot is not None:
+            return
+        if len(tuning.sources) < PROBE_LIMIT or tuning.adaptive_startup_draining:
+            return
+        health = {slot: FailoverMux._health(worker)
+                  for slot, (_, worker) in tuning.sources.items()}
+        # A playable stable source must start immediately, not be delayed by
+        # evaluating or replacing the losers of the initial race.
+        if any(h["stable"] for h in health.values()):
+            return
+        stalled = []
+        for slot, (_, worker) in tuning.sources.items():
+            h = health[slot]
+            started = worker.upstream_started_at
+            if (started is None or worker.pinned or worker.pending_requests
+                    or not worker.standby or h["fresh"]):
+                continue
+            # Long HLS segments can legitimately take more than ten seconds.
+            # Count from actual provider admission, not time in a permit queue;
+            # only completed video downloads reset the no-progress clock.
+            age = max(0.0, now - started)
+            if h["age_seconds"] is not None:
+                age = min(age, max(0.0, h["age_seconds"]))
+            if age >= max(STARTUP_NO_PROGRESS_SECONDS, h["target_seconds"]):
+                stalled.append((age, self._quality(slot, worker, mux.home_slot), slot))
+        if not stalled:
+            return
+        owner = tuning.manager
+        snapshot = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
+        alternatives = [(slot, manager, cid) for slot, manager, cid in self._options(tuning, now)
+                        if manager.upstream_slots not in waiting_subscriptions
+                        and snapshot["pool_slots"].get(str(slot), {}).get("state") == "AVAILABLE"]
+        if not alternatives:
+            return  # Keep the existing probes; never discard the only chance.
+        # Oldest lack of video progress first; ties prefer sacrificing the
+        # lower-quality candidate rather than the one with more usable data.
+        age, _, slot = min(stalled, key=lambda row: (-row[0], row[1]))
+        failed_manager, worker = tuning.sources[slot]
+        # All aliases of the failed subscription share the same cooldown.
+        # Otherwise dropping cabinet 1 would immediately admit cabinet 4
+        # on the very same provider key instead of trying an independent CDN.
+        reg = self.registry
+        for row in reg.store.all():
+            route = reg.routes.get(row["token"])
+            if route is not None and reg._same_subscription(failed_manager, route[0]):
+                tuning.reserve_retry_after[row["slot"]] = now + RETRY_SECONDS
+        tuning.adaptive_startup_draining.append(worker)
+        self._drop(tuning, slot, "STARTUP_NO_VIDEO_PROGRESS")
+        tuning.adaptive_startup_rotations += 1
+        tuning.adaptive_last_rotation_at = now
+        event = {"from_cabinet": slot, "available_replacements": [s for s, _, _ in alternatives],
+                 "no_video_progress_seconds": round(age, 1)}
+        tuning.adaptive_startup_events.append(event)
+        if owner.telemetry is not None:
+            owner.telemetry.incident(owner.telemetry_channel_id(mux.channel_id),
+                                     "cdn_probe_rotated", "STARTUP_NO_VIDEO_PROGRESS",
+                                     diagnostics=event)
+        # Do not open the fourth physical source while the old request drains.
+        self._fill(tuning, self._startup_limit(tuning, PROBE_LIMIT),
+                   now, waiting_subscriptions)
+
     @staticmethod
     def _quality(slot, worker, home):
         h = FailoverMux._health(worker)
@@ -256,10 +330,12 @@ class AdaptivePool:
             if other is not tuning and other.adaptive_waiting and not other.sources
             for _, manager, _ in self._options(other, now)
         }
+        limit = self._startup_limit(tuning, limit)
         self._fill(tuning, limit, now, waiting_subscriptions)
         if not tuning.sources and (admitting or tuning.adaptive_waiting or tuning.mux.history):
-            if self._reclaim_one(tuning, now):
+            if limit and self._reclaim_one(tuning, now):
                 self._fill(tuning, limit, now, waiting_subscriptions)
+        self._rotate_cold_probe(tuning, now, waiting_subscriptions)
         if tuning.sources:
             tuning.adaptive_waiting = False
             started = [w.upstream_started_at for _, w in tuning.sources.values()
@@ -306,12 +382,16 @@ class AdaptivePool:
         # stable reserve just to finish a race. If the startup budget is
         # exhausted, a playable but unproven source may be better than 503.
         if mux.source_stream is None and not mux.history:
-            health = [FailoverMux._health(worker) for _, worker in candidates]
+            # Keep diagnostics current even while waiting for the first
+            # playable segment window (mux.playlist has not been called yet).
+            mux.source_health = {slot: FailoverMux._health(worker) for slot, worker in candidates}
+            health = list(mux.source_health.values())
             budget = max(0, tuning.manager.startup_wait - 0.5)
             if (not any(h["stable"] for h in health)
                     and len(candidates) > 1 and now - tuning.adaptive_started < budget):
                 return None
-        raw = mux.playlist(token, candidates, now=now, usage={}, allow_fresh_start=True)
+        raw = mux.playlist(token, candidates, now=now, usage={}, allow_fresh_start=True,
+                           align_switch=True)
         if raw:
             self._settle(tuning, now)
         return raw

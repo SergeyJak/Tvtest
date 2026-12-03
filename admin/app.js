@@ -995,6 +995,7 @@
   }
   const incidentLabels = {
     cdn_decision:["Выбор CDN", "neutral"],
+    cdn_probe_rotated:["Замена источника при запуске", "neutral"],
     stream_stalled:["Зависание", "danger"], stream_recovered:["Восстановление", "success"],
     upstream_error:["Ошибка источника", "danger"], client_error:["Ошибка клиента", "warning"],
     startup_timeout:["Таймаут запуска", "warning"], segment_slow:["Медленный сегмент", "warning"]
@@ -1005,6 +1006,10 @@
     if (!d) return parts[0];
     if (d.active) parts.push("Занято " + d.active.length + " из " + d.max_streams);
     if (d.client) parts.push("Клиент " + d.client);
+    if (row.kind === "cdn_probe_rotated") {
+      parts.push("Исходный кабинет " + d.from_cabinet);
+      if (Array.isArray(d.available_replacements)) parts.push("Доступные кабинеты " + d.available_replacements.join(", "));
+    }
     if (d.from_slot != null) parts.push("Был кабинет " + d.from_slot);
     if (d.selected_slot != null) parts.push("Источник " + d.selected_slot);
     if (d.effective_buffer_delay_seconds != null) parts.push("Запас " + d.effective_buffer_delay_seconds + " с");
