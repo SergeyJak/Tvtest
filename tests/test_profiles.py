@@ -1521,6 +1521,143 @@ class ThreeCabinetTests(unittest.TestCase):
     def test_multi_output_adaptive_admission_timeout(self):
         self.check_adaptive_shared_drain_wait(True, expire=True)
 
+    def check_adaptive_cold_probe_rotation(self, multi):
+        tokens, managers = self.adaptive_setup(multi)
+        # Reproduce production: cabinets 1 and 4 share one provider URL;
+        # two other subscriptions hold two permits each, cabinet 5 holds one.
+        with patch("iptv_profiles.download_playlist", return_value=PLAYLIST):
+            self.store.update(4, "Alias", self.store.get(1)["source_url"], max_streams=1)
+        managers[4] = self.registry.resolve(tokens[4])[0]
+        tokens[5] = self.configure_backup(5)
+        managers[5] = self.registry.resolve(tokens[5])[0]
+        for slot in (2, 3):
+            self.store.update(slot, self.store.get(slot)["name"], max_streams=2)
+            self.registry.resolve(tokens[slot])
+        owner = managers[1]
+        owner.startup_wait = 18
+        cid = owner.order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        self.assertEqual(set(dict(candidates)), {1, 2, 3})
+        self.assertIs(managers[1].session_slots, managers[4].session_slots)
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        initial = dict(candidates)
+        old = initial[1]
+        # An empty old probe and two still progressing (not yet ready) probes.
+        now = time.monotonic()
+        old.upstream_started_at = now - 20
+        for slot in (2, 3):
+            initial[slot].upstream_started_at = now - 20
+            with initial[slot].gateway.lock:
+                initial[slot].gateway.cache[0] = (6.0, b"partial")
+                initial[slot].gateway.latest = 0
+                initial[slot].gateway.last_segment_download = time.time()
+        # A fresh download, even after 20 seconds of warmup, is not failure.
+        with self.registry.lock:
+            self.registry.adaptive_pool.playlist(tuning, tokens[1], now)
+        self.assertTrue(old.gateway.stop.is_set())
+        self.assertFalse(initial[2].gateway.stop.is_set())
+        self.assertFalse(initial[3].gateway.stop.is_set())
+        self.assertEqual(tuning.adaptive_startup_rotations, 1)
+        self.assertTrue(old.finished.wait(1))
+        with self.registry.lock:
+            self.registry.adaptive_pool.playlist(tuning, tokens[1], time.monotonic())
+        self.assertEqual(set(tuning.sources), {2, 3, 5})
+        self.assertNotIn(4, tuning.sources)
+        self.assertEqual(len(tuning.adaptive_startup_draining), 0)
+        winner = tuning.sources[5][1]
+        self.fill_cache(winner, "winner")
+        raw = self.registry.publish_failover(mux, tokens[1], player="parents")
+        self.assertIsNotNone(raw)
+        self.assertIs(mux.source_stream, winner)
+        first_window = {s.number: s.content for s in mux.history}
+        for slot, (_, worker) in tuning.sources.items():
+            if slot != 5:
+                self.fill_cache(worker, "faster")
+        # A faster reserve appearing after the first manifest must not cause
+        # a source switch or alter previously delivered virtual segment bytes.
+        mux.last_switch -= 30
+        self.assertIsNotNone(self.registry.publish_failover(mux, tokens[1], player="parents"))
+        self.assertIs(mux.source_stream, winner)
+        self.assertEqual(mux.switches, 0)
+        self.assertEqual({s.number: s.content for s in mux.history}, first_window)
+        self.assertFalse(winner.gateway.stop.is_set())
+        self.assertEqual(tuning.adaptive_startup_rotations, 1)
+        self.assertTrue(all(m.session_slots.in_use <= m.session_slots.limit
+                            for m in managers.values()))
+
+    def test_adaptive_cold_probe_rotation_default(self):
+        self.check_adaptive_cold_probe_rotation(False)
+
+    def test_adaptive_cold_probe_rotation_multi_output(self):
+        self.check_adaptive_cold_probe_rotation(True)
+
+    def test_adaptive_cold_probe_kept_without_free_alternative(self):
+        tokens, managers = self.adaptive_setup()
+        cid = managers[1].order[0]
+        managers[4].start(managers[4].order[1], pinned=True)
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        self.assertEqual(len(candidates), 3)
+        tuning = self.registry.tunings[1]
+        now = time.monotonic()
+        for _, worker in candidates:
+            worker.upstream_started_at = now - 20
+        with self.registry.lock:
+            self.registry.adaptive_pool.playlist(tuning, tokens[1], now)
+        self.assertEqual(tuning.adaptive_startup_rotations, 0)
+        self.assertTrue(all(not w.gateway.stop.is_set() for _, w in candidates))
+
+    def test_adaptive_switch_aligns_identical_boundary_without_replay(self):
+        from iptv_cdn_failover import FailoverMux
+        tokens, managers = self.adaptive_setup()
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        main, backup = dict(candidates)[1], dict(candidates)[2]
+        self.fill_cache(main, "same")
+        self.assertIsNotNone(mux.playlist(tokens[1], [(1, main)], align_switch=True))
+        anchor = mux.history[-1]
+        # Deliberately different upstream sequence numbers. The last three
+        # segments of the backup include an old duplicate followed by new video.
+        gw = backup.gateway
+        self.fill_cache(backup, "other")
+        with gw.lock:
+            gw.cache.clear()
+            for i, payload in enumerate((b"old-a", b"old-b", anchor.content, b"new-a", b"new-b", b"new-c"), 100):
+                gw.cache[i] = (anchor.duration, payload)
+            gw.latest = 105
+        now = time.monotonic()
+        mux.last_progress = now - 100
+        mux.last_switch = now - 100
+        before = mux.next_sequence
+        self.assertIsNotNone(mux.playlist(tokens[1], [(2, backup)], now=now, align_switch=True))
+        self.assertIs(mux.source_stream, backup)
+        appended = [s for s in mux.history if s.number >= before]
+        self.assertEqual([s.content for s in appended], [b"new-a", b"new-b", b"new-c"])
+        self.assertTrue(appended[0].discontinuity)
+        self.assertEqual([s.number for s in appended], list(range(before, before + 3)))
+
+    def test_adaptive_pressure_cannot_switch_to_unaligned_reserve(self):
+        tokens, managers = self.adaptive_setup()
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        main, backup = dict(candidates)[1], dict(candidates)[2]
+        self.fill_cache(main, "main")
+        self.assertIsNotNone(mux.playlist(tokens[1], [(1, main)], align_switch=True))
+        self.fill_cache(backup, "different")
+        with main.gateway.lock:
+            main.gateway.recent_segment_ratios.extend([1.2] * 3)
+        now = time.monotonic()
+        mux.last_switch = now - 30
+        self.assertIsNotNone(mux.playlist(tokens[1], [(1, main), (2, backup)], now=now, align_switch=True))
+        self.assertIs(mux.source_stream, main)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+        self.assertEqual(mux.switches, 0)
+        # An actual outage can still recover on a stable CDN lacking a
+        # byte-identical anchor. The decoder gets a discontinuity marker.
+        mux.last_progress = now - 100
+        self.assertIsNotNone(mux.playlist(tokens[1], [(2, backup)], now=now, align_switch=True))
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual(mux.switches, 1)
+
     def check_adaptive_race_and_reclaim(self, multi):
         tokens, managers = self.adaptive_setup(multi)
         cid, second = managers[4].order

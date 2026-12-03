@@ -739,6 +739,7 @@ def make_multi_handler(manager: MultiGateway, token: str,
                         # Draining an old request is not warming a new channel.
                         # Bound a stuck transport separately from the new source.
                         deadline += max(request_manager.timeout * 2, 1.0)
+                    rotation_budget_added = False
                     while raw is None and not request_manager.stop.is_set():
                         if admission_pending and tuning.adaptive_first_upstream_at is not None:
                             deadline = max(requested_at, tuning.adaptive_first_upstream_at) + request_manager.startup_wait
@@ -747,6 +748,12 @@ def make_multi_handler(manager: MultiGateway, token: str,
                         if handoff and handoff_stream.upstream_started_at is not None:
                             deadline = max(requested_at, handoff_stream.upstream_started_at) + request_manager.startup_wait
                             handoff = False
+                        if (tuning is not None and tuning.adaptive_startup_rotations
+                                and not rotation_budget_added and not handoff and not admission_pending):
+                            # Give the replacement one additional bounded
+                            # startup window, not a fresh deadline per probe.
+                            deadline += request_manager.startup_wait
+                            rotation_budget_added = True
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break

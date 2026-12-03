@@ -218,7 +218,34 @@ class FailoverMux:
             self.restart_session(now)
             return self._publish_from(slot, stream, now)
 
-    def _publish_from(self, slot, stream, now: float, *, reason: str = "START") -> bool:
+    def _aligned_switch_window(self, gateway, window):
+        """Use byte-identical cached video as a verified cross-CDN boundary.
+
+        None means no common anchor is known, [] means a known overlap is
+        not ready to advance continuously. Never assume equal upstream
+        sequence numbers represent equal programme time on different CDNs.
+        """
+        anchor = self.history[-1]
+        matches = [seq for seq, (duration, payload) in gateway.cache.items()
+                   if abs(duration - anchor.duration) <= 0.05 and payload == anchor.content]
+        if len(matches) == 1:
+            previous = matches[0]
+            following = [row for row in window if row[0] > previous]
+            if (following and following[0][0] == previous + 1
+                    and all(b[0] == a[0] + 1 for a, b in zip(following, following[1:]))):
+                return following
+            return []
+        if matches:
+            return []
+        # An alternative that contains previously issued video but not our
+        # last segment may still be behind; never jump back into that overlap.
+        if any(payload == entry.content and abs(duration - entry.duration) <= 0.05
+               for duration, payload in gateway.cache.values() for entry in self.history):
+            return []
+        return None
+
+    def _publish_from(self, slot, stream, now: float, *, reason: str = "START",
+                      align_switch=False, require_alignment=False) -> bool:
         """Select a worker only when it contributes playable, unseen video."""
         gateway = stream.gateway
         switching = stream is not self.source_stream
@@ -228,15 +255,33 @@ class FailoverMux:
             reset = epoch != previous_epoch
             if reset:
                 last = None
+            aligned = None
+            if switching and align_switch and self.history:
+                preview = gateway.published(commit=False)
+                aligned = self._aligned_switch_window(gateway, preview)
+                if aligned == [] or (aligned is None and require_alignment):
+                    self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
+                    return False
+                if aligned is not None and last is not None and aligned[0][0] <= last:
+                    self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
+                    return False
             if switching and last is not None:
                 # Looking at a previously used standby must not move its player's cursor.
                 window = gateway.published(commit=False)
                 if not window or window[-1][0] <= last:
                     return False
             window = gateway.published()
-            if last is not None:
+            if aligned is not None:
+                # Revalidate against the actual committed window; the edge can
+                # advance between preview and commit, but cannot skip the anchor.
+                wanted_first = aligned[0][0]
+                window = [row for row in window if row[0] >= wanted_first]
+                if not window or window[0][0] != wanted_first:
+                    self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
+                    return False
+            elif last is not None:
                 window = [row for row in window if row[0] > last]
-            if switching or reset:
+            if (switching or reset) and aligned is None:
                 window = window[-3:]
             records = [(seq, duration, gateway.segment(seq)) for seq, duration in window]
 
@@ -273,7 +318,7 @@ class FailoverMux:
 
     def playlist(self, token: str, candidates: list[tuple[int, object]], *,
                  now: float | None = None, usage: dict[int, int] | None = None,
-                 allow_fresh_start: bool = False):
+                 allow_fresh_start: bool = False, align_switch: bool = False):
         """Emit one stable HLS timeline, failing over on *published* video stalls.
 
         A CDN can continue downloading while the TV-facing HLS playlist is
@@ -315,10 +360,17 @@ class FailoverMux:
                           "SOURCE_UNAVAILABLE" if not fresh else
                           "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
                 for slot in self._alternates(sources, usage, allow_fresh_start=allow_fresh_start):
-                    if self._publish_from(slot, sources[slot], now, reason=reason):
+                    # For a still-advancing but pressured stream, a faster
+                    # reserve alone is not enough: prove a continuous boundary.
+                    # Genuine outage/stall retains the emergency discontinuity
+                    # fallback when the independent CDN has no common anchor.
+                    if self._publish_from(slot, sources[slot], now, reason=reason,
+                                          align_switch=align_switch,
+                                          require_alignment=align_switch and not (needs_replacement or stalled)):
+                        self.backup_blocker = None
                         break
                 else:
-                    self.backup_blocker = "NO_READY_BACKUP"
+                    self.backup_blocker = self.backup_blocker or "NO_READY_BACKUP"
             elif not can_switch and (needs_replacement or stalled or pressured):
                 self.backup_blocker = "SWITCH_COOLDOWN"
 
