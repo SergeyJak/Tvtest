@@ -101,6 +101,7 @@ class Tuning:
     adaptive_first_upstream_at: float | None = None
     adaptive_startup_draining: list = field(default_factory=list, repr=False)
     adaptive_startup_rotations: int = 0
+    adaptive_last_rotation_at: float | None = None
     adaptive_startup_events: list = field(default_factory=list)
 
     def note_player(self, player, now):

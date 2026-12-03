@@ -1,5 +1,7 @@
 """Three independently configured IPTV cabinets without upstream web calls."""
+import csv
 import gzip
+import io
 import json
 import os
 import stat
@@ -1534,6 +1536,10 @@ class ThreeCabinetTests(unittest.TestCase):
             self.store.update(slot, self.store.get(slot)["name"], max_streams=2)
             self.registry.resolve(tokens[slot])
         owner = managers[1]
+        admin = self.admin_state()
+        admin.telemetry_db = Path(self.temp.name) / "rotations.db"
+        owner.telemetry = Telemetry(admin.telemetry_db)
+        self.addCleanup(owner.telemetry.close)
         owner.startup_wait = 18
         cid = owner.order[0]
         mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
@@ -1558,6 +1564,14 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertFalse(initial[2].gateway.stop.is_set())
         self.assertFalse(initial[3].gateway.stop.is_set())
         self.assertEqual(tuning.adaptive_startup_rotations, 1)
+        owner.telemetry.flush()
+        exported = admin.incident_csv(kind="cdn_probe_rotated").decode("utf-8-sig")
+        row, = csv.DictReader(io.StringIO(exported))
+        self.assertEqual(row["event"], "cdn_probe_rotated")
+        self.assertEqual(row["cabinet_slot"], "1")
+        diagnostics = json.loads(row["diagnostics_json"])
+        self.assertEqual(diagnostics["from_cabinet"], 1)
+        self.assertEqual(diagnostics["available_replacements"], [5])
         self.assertTrue(old.finished.wait(1))
         with self.registry.lock:
             self.registry.adaptive_pool.playlist(tuning, tokens[1], time.monotonic())
@@ -1634,6 +1648,67 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual([s.content for s in appended], [b"new-a", b"new-b", b"new-c"])
         self.assertTrue(appended[0].discontinuity)
         self.assertEqual([s.number for s in appended], list(range(before, before + 3)))
+
+    def test_adaptive_switch_bridges_cached_video_before_backup_manifest(self):
+        tokens, managers = self.adaptive_setup()
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        main, backup = dict(candidates)[1], dict(candidates)[2]
+        self.fill_cache(main, "original")
+        mux.playlist(tokens[1], [(1, main)], align_switch=True)
+        anchor = mux.history[-1]
+        self.fill_cache(backup, "backup")
+        gw = backup.gateway
+        with gw.lock:
+            gw.cache.clear()
+            for seq in range(100, 121):
+                gw.cache[seq] = (6, anchor.content if seq == 100 else str(seq).encode())
+            gw.latest = 120
+            self.assertEqual(gw.published(commit=False)[0][0], 113)
+            missing = gw.cache.pop(107)
+            self.assertEqual(mux._aligned_switch_window(gw, gw.published(commit=False)), [])
+            gw.cache[107] = missing
+            for seq in range(108, 121):
+                gw.cache.move_to_end(seq)
+        now = time.monotonic()
+        mux.last_progress = mux.last_switch = now - 100
+        sequence = mux.next_sequence
+        for seq in range(101, 114):
+            mux.playlist(tokens[1], [(2, backup)], now=now, align_switch=True)
+            record = mux.segment_record(sequence)
+            self.assertEqual(record.content, str(seq).encode())
+            self.assertEqual(record.discontinuity, seq == 101)
+            sequence += 1
+            now += 6
+        self.assertIs(mux.source_stream, backup)
+
+    def test_adaptive_retry_only_extends_for_rotation_during_manifest(self):
+        tokens, managers = self.adaptive_setup()
+        owner = managers[1]
+        owner.startup_wait = 1
+        cid = owner.order[0]
+        url = f"{self.base}/{tokens[1]}/channel/{cid}/index.m3u8"
+        self.registry.failover_for(tokens[1], cid)
+        tuning = next(iter(self.registry.tunings.values()))
+        clock = [time.monotonic()]
+        def wait(seconds):
+            clock[0] += seconds
+            return False
+        with patch("iptv_multi.time", wraps=time) as http_time, patch.object(tuning.ended, "wait", wait):
+            http_time.monotonic.side_effect = lambda: clock[0]
+            begin = self.registry.begin_manifest
+            def rotate(*args, **kwargs):
+                selection = begin(*args, **kwargs)
+                tuning.adaptive_startup_rotations += 1
+                tuning.adaptive_last_rotation_at = clock[0]
+                return selection
+            started = clock[0]
+            with patch.object(self.registry, "begin_manifest", side_effect=rotate):
+                self.assertEqual(self.fetch_tv_url(url)[0], 503)
+            self.assertEqual(clock[0] - started, 2)
+            started = clock[0]
+            self.assertEqual(self.fetch_tv_url(url)[0], 503)
+            self.assertEqual(clock[0] - started, 1)
 
     def test_adaptive_pressure_cannot_switch_to_unaligned_reserve(self):
         tokens, managers = self.adaptive_setup()

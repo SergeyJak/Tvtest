@@ -262,6 +262,7 @@ class AdaptivePool:
         tuning.adaptive_startup_draining.append(worker)
         self._drop(tuning, slot, "STARTUP_NO_VIDEO_PROGRESS")
         tuning.adaptive_startup_rotations += 1
+        tuning.adaptive_last_rotation_at = now
         event = {"from_cabinet": slot, "available_replacements": [s for s, _, _ in alternatives],
                  "no_video_progress_seconds": round(age, 1)}
         tuning.adaptive_startup_events.append(event)

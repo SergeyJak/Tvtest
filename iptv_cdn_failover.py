@@ -218,6 +218,17 @@ class FailoverMux:
             self.restart_session(now)
             return self._publish_from(slot, stream, now)
 
+    @staticmethod
+    def _cached_bridge(gateway, previous, window):
+        """Advance one cached segment when the HLS window has moved past the cursor."""
+        if not window or window[0][0] <= previous + 1:
+            return []
+        distance = window[0][0] - previous - 1
+        if distance > len(gateway.cache) or any(
+                seq not in gateway.cache for seq in range(previous + 1, window[0][0])):
+            return []
+        return [(previous + 1, gateway.cache[previous + 1][0])]
+
     def _aligned_switch_window(self, gateway, window):
         """Use byte-identical cached video as a verified cross-CDN boundary.
 
@@ -230,6 +241,9 @@ class FailoverMux:
                    if abs(duration - anchor.duration) <= 0.05 and payload == anchor.content]
         if len(matches) == 1:
             previous = matches[0]
+            bridge = self._cached_bridge(gateway, previous, window)
+            if bridge:
+                return bridge
             following = [row for row in window if row[0] > previous]
             if (following and following[0][0] == previous + 1
                     and all(b[0] == a[0] + 1 for a, b in zip(following, following[1:]))):
@@ -272,13 +286,16 @@ class FailoverMux:
                     return False
             window = gateway.published()
             if aligned is not None:
-                # Revalidate against the actual committed window; the edge can
-                # advance between preview and commit, but cannot skip the anchor.
-                wanted_first = aligned[0][0]
-                window = [row for row in window if row[0] >= wanted_first]
-                if not window or window[0][0] != wanted_first:
-                    self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
+                # Preview and commit share the cache lock. The preview has
+                # already verified the full path to its playable edge.
+                if not window or window[-1][0] < aligned[-1][0]:
                     return False
+                window = aligned
+            elif (align_switch and not switching and last is not None
+                  and (bridge := self._cached_bridge(gateway, last, window))):
+                if now - self.last_progress < self.history[-1].duration:
+                    return False
+                window = bridge
             elif last is not None:
                 window = [row for row in window if row[0] > last]
             if (switching or reset) and aligned is None:
@@ -346,7 +363,7 @@ class FailoverMux:
             # Even a temporarily stale upstream may still advance playback
             # from its contiguous cache. Do not switch merely on stale download
             # age while that cache is still feeding the television.
-            advanced = current is not None and self._publish_from(selected, current, now)
+            advanced = current is not None and self._publish_from(selected, current, now, align_switch=align_switch)
             # A single slow transfer is not an outage. Wait for the
             # published timeline to stop, accounting for long HLS segments.
             target = self.source_health[selected]["target_seconds"] if current is not None else 0
