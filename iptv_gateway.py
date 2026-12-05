@@ -165,6 +165,8 @@ class Gateway:
         self._segment_refs: dict[int, tuple[bytes, bytes]] = {}
         self._small_rollback_edge: int | None = None
         self._previous_epoch: tuple[int, float, OrderedDict[int, tuple[float, bytes]]] | None = None
+        self._previous_bytes = 0
+        self._adaptive_cursor: tuple[int, int] | None = None
         self.cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
         self.total_bytes = 0
         self.latest = None
@@ -323,9 +325,30 @@ class Gateway:
         path = urllib.parse.urlsplit(url).path
         return hashlib.sha256(path.encode()).digest(), hashlib.sha256(url.encode()).digest()
 
+    def _discard_previous_epoch(self) -> None:
+        self._previous_epoch = None
+        self._previous_bytes = 0
+
     def _expire_previous_epoch(self, now: float) -> None:
         if self._previous_epoch is not None and now >= self._previous_epoch[1]:
-            self._previous_epoch = None
+            self._discard_previous_epoch()
+
+    def note_adaptive_cursor(self, epoch: int | None, last: int | None) -> None:
+        """Pin the next needed bytes, rather than the newest upstream edge."""
+        with self.lock:
+            self._expire_previous_epoch(time.monotonic())
+            self._adaptive_cursor = None if epoch is None or last is None else (epoch, last)
+            previous = self._previous_epoch
+            if previous is None:
+                return
+            if self._adaptive_cursor is None or previous[0] != epoch:
+                self._discard_previous_epoch()
+                return
+            rows = previous[2]
+            while rows and next(iter(rows)) <= last:
+                self._previous_bytes -= len(rows.popitem(last=False)[1][1])
+            if not rows:
+                self._discard_previous_epoch()
 
     def previous_epoch_segments(self, epoch: int, after: int) -> list[tuple[int, float, bytes]]:
         """Return the bounded previous epoch without exposing its cache mapping."""
@@ -337,21 +360,38 @@ class Gateway:
             return [(seq, duration, payload) for seq, (duration, payload) in previous[2].items()
                     if seq > after]
 
+    def _retain_published_epoch(self, now: float) -> None:
+        self._expire_previous_epoch(now)
+        cursor = self._adaptive_cursor
+        if not self.verify_sequence_restarts or (cursor is not None and cursor[0] != self.cache_epoch):
+            # A second reset can replace the unaligned candidate, but cannot
+            # replace bytes from the older epoch this TV is still draining.
+            return
+        self._discard_previous_epoch()
+        # Leave at least half the configured budget for the candidate.
+        limit = min(self.max_bytes // 2, PREVIOUS_EPOCH_MAX_BYTES)
+        if cursor is None:
+            # Unclaimed workers retain a bounded suffix, as before. No
+            # viewer has a pinned cursor when their candidate is reset.
+            sequences = reversed(self.cache)
+        else:
+            sequences = iter(range(cursor[1] + 1, (next(reversed(self.cache), cursor[1])) + 1))
+        rows = OrderedDict()
+        used = 0
+        for seq in sequences:
+            row = self.cache.get(seq)
+            if row is None or used + len(row[1]) > limit:
+                break  # Neither bridge past a gap nor skip the next clip.
+            rows[seq] = row
+            used += len(row[1])
+        if rows:
+            if cursor is None:
+                rows = OrderedDict(reversed(rows.items()))
+            self._previous_epoch = (self.cache_epoch, now + max(self.delay + 150, 180), rows)
+            self._previous_bytes = used
+
     def _reset_cache_epoch(self) -> None:
-        # Keep a bounded suffix of the old cache for the adaptive mux.
-        # Its cursor can lag Gateway.last_published_seq, so do not trim there.
-        if self.verify_sequence_restarts and self.cache:
-            retention = max(self.delay + 150, 180)
-            remaining = min(self.max_bytes, PREVIOUS_EPOCH_MAX_BYTES)
-            retained = []
-            for seq in reversed(self.cache):
-                row = self.cache[seq]
-                remaining -= len(row[1])
-                if remaining < 0:
-                    break
-                retained.append((seq, row))
-            self._previous_epoch = ((self.cache_epoch, time.monotonic() + retention,
-                                     OrderedDict(reversed(retained))) if retained else None)
+        self._retain_published_epoch(time.monotonic())
         self.cache_epoch += 1
         self.cache = OrderedDict()
         self._segment_refs.clear()
@@ -537,7 +577,19 @@ class Gateway:
 
     def _evict(self):
         duration = sum(item[0] for item in self.cache.values())
-        while self.cache and (duration > max(self.delay + 150, 180) or self.total_bytes > self.max_bytes):
+        limit_seconds = max(self.delay + 150, 180)
+        while self.cache and (duration > limit_seconds
+                              or self.total_bytes + self._previous_bytes > self.max_bytes):
+            if (self._previous_epoch is not None and duration <= limit_seconds
+                    and self.total_bytes <= self.max_bytes and len(self.cache) <= 4):
+                # If an HD candidate exceeds its reserved share, keep enough
+                # room for an anchor and a short playable window when that
+                # can fit in the total cap. Lose farthest old bytes first.
+                old = self._previous_epoch[2]
+                self._previous_bytes -= len(old.popitem(last=True)[1][1])
+                if not old:
+                    self._discard_previous_epoch()
+                continue
             seq, (seconds, data) = self.cache.popitem(last=False)
             self._segment_refs.pop(seq, None)
             duration -= seconds
@@ -754,7 +806,10 @@ class Gateway:
 
     def status(self) -> bytes:
         with self.lock:
+            self._expire_previous_epoch(time.monotonic())
             playback = self.source_diagnostics()
+            cached_bytes = self.total_bytes + self._previous_bytes
+            previous_segments = len(self._previous_epoch[2]) if self._previous_epoch else 0
             info = dict(**playback, ready=playback["buffer_state"] == "READY", delay_seconds=self.delay,
                         startup_reserve_seconds=self.startup_reserve,
                         recovery_mode=self._recovery_mode,
@@ -771,7 +826,9 @@ class Gateway:
                         seconds_since_client_manifest=round(time.time()-self.last_client_manifest_access, 1) if self.last_client_manifest_access else None,
                         seconds_since_client_segment=round(time.time()-self.last_client_segment_access, 1) if self.last_client_segment_access else None,
                         seconds_since_client_auth_failure=round(time.time()-self.last_client_auth_failure, 1) if self.last_client_auth_failure else None,
-                        cached_segments=len(self.cache), cached_mib=round(self.total_bytes / 1048576, 2),
+                        cached_segments=len(self.cache) + previous_segments, cached_bytes=cached_bytes,
+                        cached_mib=round(cached_bytes / 1048576, 2),
+                        previous_epoch_cached_segments=previous_segments,
                         errors=self.errors, slow_segments=self.slow_segments,
                          segment_transfer_samples=len(self.recent_segment_ratios),
                          segment_transfer_ratio=(sum(self.recent_segment_ratios) / len(self.recent_segment_ratios)

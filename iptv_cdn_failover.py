@@ -191,6 +191,8 @@ class FailoverMux:
     def restart_session(self, now: float):
         """Start a new viewing session without reusing stale video or sequence IDs."""
         with self.lock:
+            if self.source_stream is not None:
+                self.source_stream.gateway.note_adaptive_cursor(None, None)
             self.discontinuity_sequence += sum(segment.discontinuity for segment in self.history)
             self.history.clear()
             self.retired.clear()
@@ -285,6 +287,7 @@ class FailoverMux:
             return False
         self._append(duration, payload, slot, discontinuity=False, now=now)
         self.published_cursors[stream] = (epoch, seq)
+        stream.gateway.note_adaptive_cursor(epoch, seq)
         self.last_progress = now
         return True
 
@@ -365,9 +368,12 @@ class FailoverMux:
                 if not committed or committed[-1][0] < window[-1][0]:
                     return False
             records = [(seq, duration, gateway.segment(seq)) for seq, duration in window]
-
-        if not records or any(not payload for _, _, payload in records):
-            return False
+            if not records or any(not payload for _, _, payload in records):
+                return False
+            if align_switch:
+                # The downloader may reset as soon as its lock is released.
+                # Protect the viewer's next sequence before that can happen.
+                gateway.note_adaptive_cursor(epoch, records[-1][0])
         boundary = switching or reset
         for seq, duration, payload in records:
             gap = last is not None and seq != last + 1
@@ -377,6 +383,8 @@ class FailoverMux:
             boundary = False
 
         if switching:
+            if align_switch and self.source_stream is not None:
+                self.source_stream.gateway.note_adaptive_cursor(None, None)
             prior = self.source_slot
             if prior is not None:
                 self.switches += 1

@@ -1888,6 +1888,10 @@ class ThreeCabinetTests(unittest.TestCase):
         update("restart", 1, 6)
         update("restart", 7, 12)
         self.assertEqual(gw.cache_epoch, 1)
+        # Another reset occurs before the TV polls the first new epoch.
+        update("restart-again", 1, 6)
+        update("restart-again", 7, 13)
+        self.assertEqual(gw.cache_epoch, 2)
         self.assertEqual(last_video(), (200, "old-8"))
         for seq in (9, 10, 11):
             mux.last_progress -= 6.1
@@ -1898,6 +1902,41 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual([seg.content for seg in mux.history],
                          [f"old-{i}".encode() for i in range(6, 12)]
                          + [f"next-{i}".encode() for i in range(1, 6)])
+
+    def test_adaptive_delay_retains_next_tv_fragment_not_live_tail(self):
+        tokens, managers = self.adaptive_setup(multi=True)
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        home, reserve = (dict(candidates)[slot] for slot in (1, 2))
+        gw = home.gateway
+        gw.delay, gw.startup_reserve, gw.require_startup_reserve = 90, 30, True
+        pad = b"x" * (5 * 1024 * 1024 // 2)
+
+        def update(stream, start, end):
+            manifest = (f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{start}\n"
+                        + "".join(f"#EXTINF:6,\n{stream}-{i}.ts\n" for i in range(start, end + 1)))
+
+            def upstream(op, url, *_):
+                if op.__name__ == "media_manifest":
+                    return manifest, "https://provider.invalid/live/index.m3u8"
+                name = url.rsplit("/", 1)[-1].removesuffix(".ts").encode()
+                return name + (pad if stream == "old" else b""), 0.02
+
+            with patch.object(gw, "_upstream", side_effect=upstream):
+                gw.cycle()
+
+        update("old", 0, 20)
+        self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents")[0], 200)
+        self.assertTrue(mux.history[-1].content.startswith(b"old-5"))
+        self.fill_cache(reserve, "next")
+        with reserve.gateway.lock:
+            reserve.gateway.cache[0] = (6, b"old-6" + pad)
+        update("restart", 12, 16)
+        update("restart", 16, 21)
+        self.assertEqual(gw.cache_epoch, 1)
+        mux.last_progress -= 6.1
+        self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents")[0], 200)
+        self.assertTrue(mux.history[-1].content.startswith(b"old-6"))
 
     def test_adaptive_retry_only_extends_for_rotation_during_manifest(self):
         tokens, managers = self.adaptive_setup()

@@ -17,6 +17,9 @@ class FakeGateway:
         self.segments = [(100, 6.0), (101, 6.0), (102, 6.0)]
         self.payload = {seq: f"{label}-{seq}".encode() for seq, _ in self.segments}
 
+    def note_adaptive_cursor(self, epoch, last):
+        self.adaptive_cursor = (epoch, last)
+
     def previous_epoch_segments(self, epoch, after):
         return [row for row in getattr(self, "previous_rows", {}).get(epoch, []) if row[0] > after]
 
@@ -239,9 +242,12 @@ class MultiCdnTests(unittest.TestCase):
             mux.playlist("tv", candidates, now=now, align_switch=True)
             self.assertEqual(mux.history[-1].content, expected)
             self.assertIs(mux.source_stream, home)
+            self.assertEqual(home.gateway.adaptive_cursor, (0, int(expected[1:])))
             self.assertFalse(mux.history[-1].discontinuity)
         mux.playlist("tv", candidates, now=140, align_switch=True)
         self.assertIs(mux.source_stream, backup)
+        self.assertEqual(home.gateway.adaptive_cursor, (None, None))
+        self.assertEqual(backup.gateway.adaptive_cursor, (0, 52))
         self.assertEqual([seg.content for seg in mux.history],
                          [b"h6", b"h7", b"h8", b"h9", b"h10", b"h11", b"n1", b"n2"])
 
