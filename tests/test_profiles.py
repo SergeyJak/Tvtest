@@ -1726,12 +1726,16 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIs(mux.source_stream, main)
         self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
         self.assertEqual(mux.switches, 0)
-        # An actual outage can still recover on a stable CDN lacking a
-        # byte-identical anchor. The decoder gets a discontinuity marker.
+        # Even a genuine outage must not publish an unknown programme offset.
         mux.last_progress = now - 100
+        before = mux.next_sequence
+        previous = list(mux.history)
         self.assertIsNotNone(mux.playlist(tokens[1], [(2, backup)], now=now, align_switch=True))
-        self.assertIs(mux.source_stream, backup)
-        self.assertEqual(mux.switches, 1)
+        self.assertIs(mux.source_stream, main)
+        self.assertEqual(mux.switches, 0)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.history, previous)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
 
     def check_adaptive_race_and_reclaim(self, multi):
         tokens, managers = self.adaptive_setup(multi)
