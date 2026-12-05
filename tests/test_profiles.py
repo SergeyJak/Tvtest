@@ -1788,6 +1788,40 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual([x.content for x in mux.history if x.number >= before],
                          [f"continuation-{i}".encode() for i in range(1, 6)])
 
+    def test_adaptive_recovers_from_stopped_source_with_two_unaligned_reserves(self):
+        tokens, _ = self.adaptive_setup()
+        tokens[5] = self.configure_backup(5)
+        owner = self.registry.resolve(tokens[1])[0]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="parents")
+        primary = dict(candidates)[1]
+        tuning = next(tuning for tuning in self.registry.tunings.values() if tuning.mux is mux)
+        pool = self.registry.adaptive_pool
+        t = time.monotonic()
+        self.fill_cache(primary, "primary")
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        before = mux.next_sequence
+        anchor = mux.history[-1]
+        for slot in (2, 3):
+            self.fill_cache(dict(candidates)[slot], f"unrelated-{slot}")
+            dict(candidates)[slot].upstream_started_at = t
+        with self.registry.lock:
+            tuning.adaptive_probe_until = t
+            tuning.reserve_retry_after[1] = t + 120
+            tuning.reserve_retry_after[4] = t + 120
+            pool._drop(tuning, 1, "WORKER_STOPPED")
+            pool.playlist(tuning, tokens[1], t + 30)
+            self.assertIn(5, tuning.sources)
+            self.assertEqual(len(tuning.sources), 2)
+            self.assertEqual(mux.next_sequence, before)
+            backup = tuning.sources[5][1]
+            self.fill_cache(backup, "continuity")
+            with backup.gateway.lock:
+                backup.gateway.cache[0] = (anchor.duration, anchor.content)
+            pool.playlist(tuning, tokens[1], t + 31)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [f"continuity-{i}".encode() for i in range(1, 6)])
+
     def test_adaptive_retry_only_extends_for_rotation_during_manifest(self):
         tokens, managers = self.adaptive_setup()
         owner = managers[1]

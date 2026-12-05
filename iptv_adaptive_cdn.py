@@ -351,7 +351,10 @@ class AdaptivePool:
             tuning.adaptive_probe_until = now + PROBE_SECONDS
         others = [(slot, worker) for slot, (_, worker) in tuning.sources.items()
                   if worker is not mux.source_stream]
-        if len(others) > 1:
+        # If the selected worker vanished, keep two real recovery candidates,
+        # not a single candidate plus an occupied slot for a dead worker.
+        reserve_count = STEADY_LIMIT - int(len(others) < len(tuning.sources))
+        if len(others) > reserve_count:
             all_measured = all((FailoverMux._health(worker)["transfer_samples"] or 0) >= 3
                                for _, worker in others)
             if all_measured or now >= tuning.adaptive_probe_until:
@@ -361,9 +364,9 @@ class AdaptivePool:
                     # stalled TV. Prefer a ready standby that can actually join.
                     return quality[0] and mux.has_aligned_reserve(item[1]), quality
 
-                keep = max(others, key=reserve_rank)[0]
+                keep = {slot for slot, _ in sorted(others, key=reserve_rank, reverse=True)[:reserve_count]}
                 for slot, _ in others:
-                    if slot != keep:
+                    if slot not in keep:
                         self._drop(tuning, slot, "PROBE_LOST")
                 tuning.adaptive_probe_until = now
         # Rotate only a persistently unhealthy unused backup. Keep a working
@@ -392,18 +395,23 @@ class AdaptivePool:
                        for other in reg.tunings.values() if other is not tuning)):
             return
         selected = tuning.sources.get(mux.source_slot)
-        if selected is None or selected[1] is not mux.source_stream:
+        targets = [health["target_seconds"] for health in mux.source_health.values()]
+        target = (mux.source_health[mux.source_slot]["target_seconds"]
+                  if selected is not None and selected[1] is mux.source_stream
+                  else max(targets, default=6))
+        wait = max(BAD_RESERVE_SECONDS, 2 * target)
+        if now - mux.last_progress < wait:
             return
-        target = mux.source_health[mux.source_slot]["target_seconds"]
-        if now - mux.last_progress < max(BAD_RESERVE_SECONDS, 2 * target):
+        unaligned = [(slot, worker) for slot, (_, worker) in tuning.sources.items()
+                     if worker is not mux.source_stream and worker.standby
+                     and not worker.pinned and not worker.pending_requests
+                     and worker.upstream_started_at is not None
+                     and now - worker.upstream_started_at >= wait
+                     and FailoverMux._health(worker)["switch_ready"]
+                     and not mux.has_aligned_reserve(worker)]
+        if not unaligned:
             return
-        slot, (_, reserve) = next(item for item in tuning.sources.items()
-                                   if item[1][1] is not mux.source_stream)
-        started = reserve.upstream_started_at
-        if (not reserve.standby or reserve.pinned or reserve.pending_requests
-                or started is None or now - started < max(BAD_RESERVE_SECONDS, 2 * target)
-                or not FailoverMux._health(reserve)["switch_ready"] or mux.has_aligned_reserve(reserve)):
-            return
+        slot, reserve = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
         owner = tuning.manager
         availability = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
         for replacement, manager, cid in self._options(tuning, now):
