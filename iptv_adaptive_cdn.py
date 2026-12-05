@@ -355,7 +355,13 @@ class AdaptivePool:
             all_measured = all((FailoverMux._health(worker)["transfer_samples"] or 0) >= 3
                                for _, worker in others)
             if all_measured or now >= tuning.adaptive_probe_until:
-                keep = max(others, key=lambda item: self._quality(*item, mux.home_slot))[0]
+                def reserve_rank(item):
+                    quality = self._quality(*item, mux.home_slot)
+                    # A fast but unrelated live edge cannot safely recover a
+                    # stalled TV. Prefer a ready standby that can actually join.
+                    return quality[0] and mux.has_aligned_reserve(item[1]), quality
+
+                keep = max(others, key=reserve_rank)[0]
                 for slot, _ in others:
                     if slot != keep:
                         self._drop(tuning, slot, "PROBE_LOST")
@@ -373,6 +379,43 @@ class AdaptivePool:
                     tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
                     tuning.adaptive_bad_since.pop(slot, None)
                     self._drop(tuning, slot, "UNSTABLE_RESERVE")
+
+    def _probe_continuity_recovery(self, tuning, now):
+        """Replace an unused incompatible reserve, not the selected timeline."""
+        mux = tuning.mux
+        reg = self.registry
+        if (mux.backup_blocker != "UNVERIFIED_CDN_BOUNDARY"
+                or tuning.adaptive_probe_until is None or now < tuning.adaptive_probe_until
+                or len(tuning.sources) != STEADY_LIMIT
+                or self._startup_limit(tuning, PROBE_LIMIT) <= len(tuning.sources)
+                or any(other.adaptive_waiting and not other.sources
+                       for other in reg.tunings.values() if other is not tuning)):
+            return
+        selected = tuning.sources.get(mux.source_slot)
+        if selected is None or selected[1] is not mux.source_stream:
+            return
+        target = mux.source_health[mux.source_slot]["target_seconds"]
+        if now - mux.last_progress < max(BAD_RESERVE_SECONDS, 2 * target):
+            return
+        slot, (_, reserve) = next(item for item in tuning.sources.items()
+                                   if item[1][1] is not mux.source_stream)
+        started = reserve.upstream_started_at
+        if (not reserve.standby or reserve.pinned or reserve.pending_requests
+                or started is None or now - started < max(BAD_RESERVE_SECONDS, 2 * target)
+                or not FailoverMux._health(reserve)["switch_ready"] or mux.has_aligned_reserve(reserve)):
+            return
+        owner = tuning.manager
+        availability = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
+        for replacement, manager, cid in self._options(tuning, now):
+            if (availability["pool_slots"].get(str(replacement), {}).get("state") == "AVAILABLE"
+                    and self._open(tuning, replacement, manager, cid)):
+                # Admit independently first: if there is no capacity, retain
+                # the existing standby. Count any draining request in budget.
+                tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
+                tuning.adaptive_startup_draining.append(reserve)
+                tuning.adaptive_bad_since.pop(slot, None)
+                self._drop(tuning, slot, "UNALIGNED_RESERVE")
+                return
 
     def playlist(self, tuning, token, now):
         self.refresh(tuning, now)
@@ -394,6 +437,7 @@ class AdaptivePool:
                            align_switch=True)
         if raw:
             self._settle(tuning, now)
+            self._probe_continuity_recovery(tuning, now)
         return raw
 
     def select(self, home, owner, wanted, key, player, now, tuning_type, checkpoint_type, denial):

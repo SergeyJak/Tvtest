@@ -1682,6 +1682,112 @@ class ThreeCabinetTests(unittest.TestCase):
             now += 6
         self.assertIs(mux.source_stream, backup)
 
+    def test_adaptive_keeps_proven_reserve_over_faster_unaligned_candidate(self):
+        tokens, managers = self.adaptive_setup()
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        primary, fast, aligned = (dict(candidates)[i] for i in (1, 2, 3))
+        self.fill_cache(primary, "home")
+        t = time.monotonic()
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        anchor = mux.history[-1]
+        self.fill_cache(fast, "unrelated")
+        self.fill_cache(aligned, "continuation")
+        with aligned.gateway.lock:
+            aligned.gateway.cache[0] = (anchor.duration, anchor.content)
+        tuning = next(tuning for tuning in self.registry.tunings.values() if tuning.mux is mux)
+        pool = self.registry.adaptive_pool
+        with self.registry.lock, patch.object(pool, "_quality", side_effect=lambda slot, w, h: (
+                True, slot == 2)):  # Both are ready; slot 2 is faster.
+            tuning.adaptive_probe_until = t
+            pool._settle(tuning, t)
+        self.assertEqual(set(tuning.sources), {1, 3})
+        self.assertIs(tuning.sources[3][1], aligned)
+        self.assertFalse(aligned.gateway.stop.is_set())
+
+    def test_adaptive_failover_preserves_segments_and_other_tv_over_http(self):
+        tokens, managers = self.adaptive_setup(multi=True)
+        self.store.update(1, "TV 1", max_streams=2)
+        owner = self.registry.resolve(tokens[1])[0]
+        first, second = owner.order
+        east, east_workers = self.registry.failover_for(tokens[1], first, player="east")
+        west, west_workers = self.registry.failover_for(tokens[1], second, player="west")
+        main, reserve = dict(east_workers)[1], dict(east_workers)[2]
+        other = dict(west_workers)[1]
+        self.fill_cache(main, "east")
+        self.fill_cache(other, "west")
+        first_status, first_manifest = self.fetch_manifest(tokens[1], first, "east")
+        second_status, second_manifest = self.fetch_manifest(tokens[1], second, "west")
+        self.assertEqual((first_status, second_status), (200, 200))
+        self.assertIs(east.source_stream, main)
+        self.assertIs(west.source_stream, other)
+        before = east.next_sequence
+        old_segment = next(row for row in first_manifest.splitlines() if row.startswith("/"))
+        old_status, old_video = self.fetch_tv_url(self.base + old_segment)
+        self.assertEqual(old_status, 200)
+        self.assertTrue(old_video.startswith("east-"))
+        self.fill_cache(reserve, "unrelated")
+        now = time.monotonic()
+        east.last_progress = east.last_switch = now - 20
+        self.assertEqual(self.fetch_manifest(tokens[1], first, "east"), (200, first_manifest))
+        self.assertEqual(east.next_sequence, before)
+        self.assertIs(east.source_stream, main)
+        anchor = east.history[-1]
+        self.fill_cache(reserve, "after")
+        with reserve.gateway.lock:
+            reserve.gateway.cache[0] = (anchor.duration, anchor.content)
+        def manifest_rows(manifest):
+            return [row for row in manifest.splitlines() if row.startswith("/")]
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            results = list(requests.map(lambda args: self.fetch_manifest(tokens[1], *args),
+                                        [(first, "east"), (second, "west")]))
+        self.assertEqual([status for status, _ in results], [200, 200])
+        self.assertEqual(results[1][1], second_manifest)
+        self.assertIs(west.source_stream, other)
+        self.assertFalse(other.gateway.stop.is_set())
+        self.assertIs(east.source_stream, reserve)
+        self.assertEqual(manifest_rows(results[0][1])[:len(manifest_rows(first_manifest))],
+                         manifest_rows(first_manifest))
+        appended = [self.fetch_tv_url(self.base + row)
+                    for row in manifest_rows(results[0][1])[len(manifest_rows(first_manifest)):]]
+        self.assertEqual(appended, [(200, f"after-{n}") for n in range(1, 6)])
+        self.assertEqual(self.fetch_tv_url(self.base + old_segment), (200, old_video))
+
+    def test_adaptive_stall_probes_free_cdn_without_dropping_playing_worker(self):
+        tokens, _ = self.adaptive_setup()
+        owner = self.registry.resolve(tokens[1])[0]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="parents")
+        primary, unrelated = (dict(candidates)[slot] for slot in (1, 2))
+        tuning = next(tuning for tuning in self.registry.tunings.values() if tuning.mux is mux)
+        pool = self.registry.adaptive_pool
+        now = time.monotonic()
+        self.fill_cache(primary, "primary")
+        self.fill_cache(unrelated, "unrelated")
+        mux.playlist(tokens[1], [(1, primary)], now=now, align_switch=True)
+        before = mux.next_sequence
+        with self.registry.lock:
+            for slot in list(tuning.sources):
+                if slot not in (1, 2):
+                    tuning.reserve_retry_after[slot] = now + 120
+                    pool._drop(tuning, slot, "PROBE_LOST")
+            tuning.adaptive_probe_until = now
+            pool.playlist(tuning, tokens[1], now)
+            self.assertEqual(set(tuning.sources), {1, 2})
+            pool.playlist(tuning, tokens[1], now + 30)
+            self.assertEqual(set(tuning.sources), {1, 4})
+            self.assertTrue(unrelated.gateway.stop.is_set())
+            self.assertFalse(primary.gateway.stop.is_set())
+            self.assertEqual(mux.next_sequence, before)
+            backup = tuning.sources[4][1]
+            self.fill_cache(backup, "continuation")
+            with backup.gateway.lock:
+                anchor = mux.history[-1]
+                backup.gateway.cache[0] = (anchor.duration, anchor.content)
+            pool.playlist(tuning, tokens[1], now + 31)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [f"continuation-{i}".encode() for i in range(1, 6)])
+
     def test_adaptive_retry_only_extends_for_rotation_during_manifest(self):
         tokens, managers = self.adaptive_setup()
         owner = managers[1]

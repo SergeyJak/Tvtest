@@ -242,14 +242,13 @@ class FailoverMux:
                    if abs(duration - anchor.duration) <= 0.05 and payload == anchor.content]
         if len(matches) == 1:
             previous = matches[0]
-            bridge = self._cached_bridge(gateway, previous, window)
-            if bridge:
-                return bridge
-            following = [row for row in window if row[0] > previous]
-            if (following and following[0][0] == previous + 1
-                    and all(b[0] == a[0] + 1 for a, b in zip(following, following[1:]))):
-                return following
-            return []
+            following = self._cached_bridge(gateway, previous, window)
+            if not following:
+                following = [row for row in window if row[0] > previous]
+            if (not following or following[0][0] != previous + 1
+                    or any(b[0] != a[0] + 1 for a, b in zip(following, following[1:]))):
+                return []
+            return following if self._new_video(gateway, following) else []
         if matches:
             return []
         # An alternative that contains previously issued video but not our
@@ -258,6 +257,27 @@ class FailoverMux:
                for duration, payload in gateway.cache.values() for entry in self.history):
             return []
         return None
+
+    def _new_video(self, gateway, window) -> bool:
+        """Reject exact replays in the current virtual window and incoming batch."""
+        seen = {entry.content for entry in self.history}
+        for seq, _ in window:
+            cached = gateway.cache.get(seq)
+            if cached is None or not cached[1] or cached[1] in seen:
+                return False
+            seen.add(cached[1])
+        return True
+
+    def has_aligned_reserve(self, stream) -> bool:
+        """Check whether a standby can continue now, without publishing to the TV."""
+        gateway = stream.gateway
+        with self.lock, gateway.lock:
+            if not self.history or stream is self.source_stream:
+                return False
+            epoch = gateway.cache_epoch
+            previous_epoch, last = self.published_cursors.get(stream, (epoch, None))
+            aligned = self._aligned_switch_window(gateway, gateway.published(commit=False))
+            return bool(aligned and (epoch != previous_epoch or last is None or aligned[0][0] > last))
 
     def _publish_from(self, slot, stream, now: float, *, reason: str = "START",
                       align_switch=False) -> bool:
@@ -310,6 +330,11 @@ class FailoverMux:
             if (switching or reset) and aligned is None:
                 window = window[-3:]
             if align_switch and window:
+                # A bridge may release one segment at a time. Recheck each
+                # later batch even after the initial CDN boundary was accepted.
+                if self.history and aligned is None and not self._new_video(gateway, window):
+                    self.backup_blocker = "REPEATED_SOURCE_SEGMENT"
+                    return False
                 committed = gateway.published()
                 if not committed or committed[-1][0] < window[-1][0]:
                     return False

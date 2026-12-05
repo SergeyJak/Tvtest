@@ -118,6 +118,37 @@ class MultiCdnTests(unittest.TestCase):
         self.assertEqual(mux.source_slot, 2)
         self.assertEqual(mux.switches, 1)
 
+    def test_adaptive_unique_anchor_is_not_proof_if_following_video_repeats(self):
+        mux = FailoverMux()
+        source, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        before = mux.next_sequence
+        # The anchor is unique, but the next sequence is footage we displayed.
+        self.adaptive_window(backup, [(217, b"c"), (218, b"b"), (219, b"d")])
+        mux.playlist("tv", [(2, backup)], now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertIs(mux.source_stream, source)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+
+    def test_adaptive_checks_replay_after_first_cached_bridge(self):
+        mux = FailoverMux()
+        source, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        self.adaptive_window(backup, [(200, b"c"), (201, b"d"), (202, b"b"),
+                                      (203, b"e"), (204, b"f"), (205, b"g")],
+                             visible={203, 204, 205})
+        # Identical transport bytes are still a repeat with a different EXTINF.
+        backup.gateway.cache[202] = (6.2, b"b")
+        mux.playlist("tv", [(2, backup)], now=130, align_switch=True)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual(mux.history[-1].content, b"d")
+        before = mux.next_sequence
+        mux.playlist("tv", [(2, backup)], now=136, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.backup_blocker, "REPEATED_SOURCE_SEGMENT")
+
     def test_quality_start_uses_ready_backup_without_waiting_for_home(self):
         mux = FailoverMux()
         a, b = FakeStream("home"), FakeStream("backup")
