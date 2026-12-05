@@ -46,7 +46,8 @@ class FailoverMux:
     An immutable copy/reference of each published transport-stream segment
     remains available for old TV segment requests even if its source worker
     advances or rotates. EXT-X-DISCONTINUITY resets the decoder on a change.
-    No attempt is made to align programme timestamps across separate CDNs.
+    Adaptive playback verifies cross-source boundaries using cached content;
+    independent encodes without a common anchor cannot be safely joined.
     """
 
     def __init__(self, home_slot: int = 1, *, channel_id: str | None = None,
@@ -259,7 +260,7 @@ class FailoverMux:
         return None
 
     def _publish_from(self, slot, stream, now: float, *, reason: str = "START",
-                      align_switch=False, require_alignment=False) -> bool:
+                      align_switch=False) -> bool:
         """Select a worker only when it contributes playable, unseen video."""
         gateway = stream.gateway
         switching = stream is not self.source_stream
@@ -270,24 +271,26 @@ class FailoverMux:
             if reset:
                 last = None
             aligned = None
-            if switching and align_switch and self.history:
-                preview = gateway.published(commit=False)
+            # A replacement worker or a cache epoch reset has no comparable
+            # upstream sequence numbers. In adaptive mode require the exact
+            # last published content even during an outage.
+            verify_boundary = align_switch and bool(self.history) and (switching or reset)
+            preview = gateway.published(commit=False) if align_switch else None
+            if verify_boundary:
                 aligned = self._aligned_switch_window(gateway, preview)
-                if aligned == [] or (aligned is None and require_alignment):
+                if not aligned:
                     self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
                     return False
-                if aligned is not None and last is not None and aligned[0][0] <= last:
+                if last is not None and aligned[0][0] <= last:
                     self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
                     return False
             if switching and last is not None:
                 # Looking at a previously used standby must not move its player's cursor.
-                window = gateway.published(commit=False)
+                window = preview if align_switch else gateway.published(commit=False)
                 if not window or window[-1][0] <= last:
                     return False
-            window = gateway.published()
+            window = preview if align_switch else gateway.published()
             if aligned is not None:
-                # Preview and commit share the cache lock. The preview has
-                # already verified the full path to its playable edge.
                 if not window or window[-1][0] < aligned[-1][0]:
                     return False
                 window = aligned
@@ -298,8 +301,18 @@ class FailoverMux:
                 window = bridge
             elif last is not None:
                 window = [row for row in window if row[0] > last]
+            if align_switch and self.history and aligned is None and last is not None and window:
+                # Do not advance to a new run across a missing segment.
+                if (window[0][0] != last + 1
+                        or any(b[0] != a[0] + 1 for a, b in zip(window, window[1:]))):
+                    self.backup_blocker = "UNVERIFIED_SOURCE_GAP"
+                    return False
             if (switching or reset) and aligned is None:
                 window = window[-3:]
+            if align_switch and window:
+                committed = gateway.published()
+                if not committed or committed[-1][0] < window[-1][0]:
+                    return False
             records = [(seq, duration, gateway.segment(seq)) for seq, duration in window]
 
         if not records or any(not payload for _, _, payload in records):
@@ -363,6 +376,7 @@ class FailoverMux:
             # Even a temporarily stale upstream may still advance playback
             # from its contiguous cache. Do not switch merely on stale download
             # age while that cache is still feeding the television.
+            self.backup_blocker = None
             advanced = current is not None and self._publish_from(selected, current, now, align_switch=align_switch)
             # A single slow transfer is not an outage. Wait for the
             # published timeline to stop, accounting for long HLS segments.
@@ -371,25 +385,21 @@ class FailoverMux:
             needs_replacement = current is None or (not fresh and not advanced and stalled)
             pressured = current is not None and self.source_health[selected]["pressured"]
             can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
-            self.backup_blocker = None
             if can_switch and (needs_replacement or stalled or pressured):
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
                           "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
                 for slot in self._alternates(sources, usage, allow_fresh_start=allow_fresh_start):
-                    # For a still-advancing but pressured stream, a faster
-                    # reserve alone is not enough: prove a continuous boundary.
-                    # Genuine outage/stall retains the emergency discontinuity
-                    # fallback when the independent CDN has no common anchor.
+                    # Adaptive continuity is required even in a real outage.
+                    # Keep published video instead of silently skipping.
                     if self._publish_from(slot, sources[slot], now, reason=reason,
-                                          align_switch=align_switch,
-                                          require_alignment=align_switch and not (needs_replacement or stalled)):
+                                          align_switch=align_switch):
                         self.backup_blocker = None
                         break
                 else:
                     self.backup_blocker = self.backup_blocker or "NO_READY_BACKUP"
             elif not can_switch and (needs_replacement or stalled or pressured):
-                self.backup_blocker = "SWITCH_COOLDOWN"
+                self.backup_blocker = self.backup_blocker or "SWITCH_COOLDOWN"
 
             if not self.history:
                 return None
