@@ -7,6 +7,7 @@ No subscriptions or upstream URLs are ever printed or saved.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import math
@@ -24,6 +25,8 @@ from pathlib import Path
 from typing import Callable
 
 from iptv_healthcheck import UA, entries_from_m3u
+
+PREVIOUS_EPOCH_MAX_BYTES = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -132,7 +135,8 @@ class Gateway:
                  refresh_cooldown: float = 20, startup_reserve: float | None = None,
                  fast_start: bool = False,
                  on_event: Callable[[str, str, float | None], None] | None = None,
-                 require_startup_reserve: bool = False, upstream_slots=None):
+                 require_startup_reserve: bool = False, upstream_slots=None,
+                 verify_sequence_restarts: bool = False):
         self.upstream_slots = upstream_slots
         self._url = url
         self.source_refresher = source_refresher
@@ -155,6 +159,14 @@ class Gateway:
         self.max_bytes, self.max_segment = max_bytes, max_segment
         self.lock = threading.RLock()
         self.cache_epoch = 0
+        # The adaptive mux uses cache epochs to reject unproved source
+        # boundaries. Native playback keeps its existing reset policy.
+        self.verify_sequence_restarts = verify_sequence_restarts
+        self._segment_refs: dict[int, tuple[bytes, bytes]] = {}
+        self._small_rollback_edge: int | None = None
+        self._previous_epoch: tuple[int, float, OrderedDict[int, tuple[float, bytes]]] | None = None
+        self._previous_bytes = 0
+        self._adaptive_cursor: tuple[int, int] | None = None
         self.cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
         self.total_bytes = 0
         self.latest = None
@@ -306,7 +318,158 @@ class Gateway:
         data = fetch_segment(url, self.timeout, self.max_segment)
         return data, time.monotonic() - start
 
+    @staticmethod
+    def _segment_ref(url: str) -> tuple[bytes, bytes]:
+        # Keep neither signed URLs nor account tokens in the cache metadata.
+        # A query-only signature rotation is not itself a feed restart.
+        path = urllib.parse.urlsplit(url).path
+        return hashlib.sha256(path.encode()).digest(), hashlib.sha256(url.encode()).digest()
+
+    def _discard_previous_epoch(self) -> None:
+        self._previous_epoch = None
+        self._previous_bytes = 0
+
+    def _expire_previous_epoch(self, now: float) -> None:
+        if self._previous_epoch is not None and now >= self._previous_epoch[1]:
+            self._discard_previous_epoch()
+
+    def note_adaptive_cursor(self, epoch: int | None, last: int | None) -> None:
+        """Pin the next needed bytes, rather than the newest upstream edge."""
+        with self.lock:
+            self._expire_previous_epoch(time.monotonic())
+            self._adaptive_cursor = None if epoch is None or last is None else (epoch, last)
+            previous = self._previous_epoch
+            if previous is None:
+                return
+            if self._adaptive_cursor is None or previous[0] != epoch:
+                self._discard_previous_epoch()
+                return
+            rows = previous[2]
+            while rows and next(iter(rows)) <= last:
+                self._previous_bytes -= len(rows.popitem(last=False)[1][1])
+            if not rows:
+                self._discard_previous_epoch()
+
+    def previous_epoch_segments(self, epoch: int, after: int) -> list[tuple[int, float, bytes]]:
+        """Return the bounded previous epoch without exposing its cache mapping."""
+        with self.lock:
+            self._expire_previous_epoch(time.monotonic())
+            previous = self._previous_epoch
+            if previous is None or previous[0] != epoch:
+                return []
+            return [(seq, duration, payload) for seq, (duration, payload) in previous[2].items()
+                    if seq > after]
+
+    def _retain_published_epoch(self, now: float) -> None:
+        self._expire_previous_epoch(now)
+        cursor = self._adaptive_cursor
+        if not self.verify_sequence_restarts or cursor is None:
+            # Nothing has been promised to a TV by this worker. Give the
+            # refreshed candidate the full budget to reach its startup buffer.
+            self._discard_previous_epoch()
+            return
+        if cursor[0] != self.cache_epoch:
+            # A second reset can replace the unaligned candidate, but cannot
+            # replace bytes from the older epoch this TV is still draining.
+            return
+        self._discard_previous_epoch()
+        # Leave at least half the configured budget for the candidate.
+        limit = min(self.max_bytes // 2, PREVIOUS_EPOCH_MAX_BYTES)
+        sequences = range(cursor[1] + 1, next(reversed(self.cache), cursor[1]) + 1)
+        rows = OrderedDict()
+        used = 0
+        for seq in sequences:
+            row = self.cache.get(seq)
+            if row is None or used + len(row[1]) > limit:
+                break  # Neither bridge past a gap nor skip the next clip.
+            rows[seq] = row
+            used += len(row[1])
+        if rows:
+            self._previous_epoch = (self.cache_epoch, now + max(self.delay + 150, 180), rows)
+            self._previous_bytes = used
+
+    def _reset_cache_epoch(self) -> None:
+        self._retain_published_epoch(time.monotonic())
+        self.cache_epoch += 1
+        self.cache = OrderedDict()
+        self._segment_refs.clear()
+        self._small_rollback_edge = None
+        self.recent_segment_ratios.clear()
+        self.total_bytes = 0
+        self.latest = None
+        self.last_published_seq = None
+        self._published_start = None
+        self._last_published_at = None
+        self._recovery_mode = False
+
+    def _verify_reused_sequences(self, listed: list[Segment]):
+        """Before appending, disambiguate a reused sequence from an old playlist.
+
+        Returns (accept_manifest, reset_epoch, fetched_samples). An unpublished
+        lookup is bounded to two overlaps per poll; keep the old cache if
+        their bytes cannot yet be verified. No I/O while holding the cache lock.
+        """
+        edge = listed[-1].sequence
+        with self.lock:
+            latest = self.latest
+            if (not self.verify_sequence_restarts or self._pending_source_reset
+                    or latest is None or edge < latest - 10):
+                return True, False, {}
+            prior_lower = self._small_rollback_edge
+            if edge < latest:
+                self._small_rollback_edge = edge
+                if prior_lower is None or edge <= prior_lower:
+                    return False, False, {}
+            epoch = self.cache_epoch
+            probes = []
+            for segment in reversed(listed):
+                cached = self.cache.get(segment.sequence)
+                previous = self._segment_refs.get(segment.sequence)
+                if cached is None or previous is None:
+                    continue
+                new = self._segment_ref(segment.url)
+                changed = new[0] != previous[0] or (prior_lower is not None and new[1] != previous[1])
+                # The provider may reuse the exact same URI after numbering
+                # restarts. After a rollback, verify the newest common bytes
+                # even if the overlap URLs look unchanged.
+                if changed or (prior_lower is not None and not probes):
+                    probes.append((segment, cached[1], new))
+            if not probes:
+                if prior_lower is not None and listed[0].sequence > latest:
+                    # An advancing, disjoint window might contain the TV's
+                    # exact anchor under new sequence numbers. Warm it in a
+                    # separate epoch so the mux must prove any splice.
+                    return True, True, {}
+                return edge >= latest and prior_lower is None, False, {}
+
+        samples = {}
+        for segment, previous_bytes, ref in probes[:2]:
+            if self.stop.is_set():
+                return False, False, {}
+            try:
+                payload, elapsed = self._upstream(self._read_segment, segment.url)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.IncompleteRead) as exc:
+                self.record_upstream_failure("SEGMENT", exc, segment.sequence)
+                return False, False, {}
+            samples[segment.sequence] = (payload, elapsed)
+            with self.lock:
+                if self.cache_epoch != epoch or self._pending_source_reset:
+                    return False, False, {}
+                if payload != previous_bytes:
+                    # Reuse actual new bytes under the fresh epoch only.
+                    return True, True, samples
+                self._segment_refs[segment.sequence] = ref
+
+        with self.lock:
+            accepted = edge >= latest
+            if accepted:
+                self._small_rollback_edge = None
+        return accepted, False, {}
+
     def cycle(self):
+        if self._previous_epoch is not None:
+            with self.lock:
+                self._expire_previous_epoch(time.monotonic())
         # 404/502 bursts used to poll a broken provider manifest every 2 sec.
         # Bound retries while still checking regularly for a recovered feed.
         if time.monotonic() < self.manifest_backoff_until:
@@ -316,34 +479,22 @@ class Gateway:
             target, listed = parse_media(body, base)
             if not listed:
                 raise ValueError('empty_playlist')
+            accept, restarted, samples = self._verify_reused_sequences(listed)
             with self.lock:
-                if self._pending_source_reset:
-                    # Never mix identical HLS sequence numbers from two
-                    # upstream URLs. The old cache is kept until validation.
-                    self.cache_epoch += 1
-                    self.cache.clear()
-                    self.recent_segment_ratios.clear()
-                    self.total_bytes = 0
-                    self.latest = None
-                    self.last_published_seq = None
-                    self._published_start = None
-                    self._last_published_at = None
-                    self._recovery_mode = False
+                self.manifest_failure_streak = 0
+                self.manifest_backoff_until = 0.0
+                self.consecutive_manifest_404 = 0
+                if not accept:
+                    return
+                if self._pending_source_reset or restarted:
+                    # Never mix identical sequence numbers across feeds.
+                    self._reset_cache_epoch()
                     self._pending_source_reset = False
                     if not self.require_startup_reserve:
                         self._fast_start_at = time.monotonic() + 3.0
                     self.segment_failure_streak = 0
-                self.manifest_failure_streak = 0
-                self.manifest_backoff_until = 0.0
-                if self.latest is not None and listed[-1].sequence < self.latest - 10:
-                    self.cache_epoch += 1
-                    self.cache.clear()
-                    self.recent_segment_ratios.clear()
-                    self.total_bytes = 0
-                    self.last_published_seq = None
-                    self._published_start = None
-                    self._last_published_at = None
-                    self._recovery_mode = False
+                elif self.latest is not None and listed[-1].sequence < self.latest - 10:
+                    self._reset_cache_epoch()
                 if self.latest is None or self.latest != listed[-1].sequence:
                     self.last_progress = time.time()
                 self.latest = listed[-1].sequence
@@ -363,7 +514,8 @@ class Gateway:
                 if present:
                     continue
                 try:
-                    data, duration = self._upstream(self._read_segment, segment.url)
+                    sample = samples.get(segment.sequence)
+                    data, duration = sample if sample is not None else self._upstream(self._read_segment, segment.url)
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.IncompleteRead) as exc:
                     self.record_upstream_failure('SEGMENT', exc, segment.sequence)
                     with self.lock:
@@ -393,6 +545,7 @@ class Gateway:
                         self.recent_segment_ratios.append(duration / max(segment.duration, 0.001))
                         self.last_segment_download = time.time()
                         self.cache[segment.sequence] = (segment.duration, data)
+                        self._segment_refs[segment.sequence] = self._segment_ref(segment.url)
                         self.cache = OrderedDict(sorted(self.cache.items()))
                         self.total_bytes += len(data)
                     self._evict()
@@ -422,8 +575,21 @@ class Gateway:
 
     def _evict(self):
         duration = sum(item[0] for item in self.cache.values())
-        while self.cache and (duration > max(self.delay + 150, 180) or self.total_bytes > self.max_bytes):
-            _, (seconds, data) = self.cache.popitem(last=False)
+        limit_seconds = max(self.delay + 150, 180)
+        while self.cache and (duration > limit_seconds
+                              or self.total_bytes + self._previous_bytes > self.max_bytes):
+            if (self._previous_epoch is not None and duration <= limit_seconds
+                    and self.total_bytes <= self.max_bytes and len(self.cache) <= 4):
+                # If an HD candidate exceeds its reserved share, keep enough
+                # room for an anchor and a short playable window when that
+                # can fit in the total cap. Lose farthest old bytes first.
+                old = self._previous_epoch[2]
+                self._previous_bytes -= len(old.popitem(last=True)[1][1])
+                if not old:
+                    self._discard_previous_epoch()
+                continue
+            seq, (seconds, data) = self.cache.popitem(last=False)
+            self._segment_refs.pop(seq, None)
             duration -= seconds
             self.total_bytes -= len(data)
 
@@ -638,7 +804,10 @@ class Gateway:
 
     def status(self) -> bytes:
         with self.lock:
+            self._expire_previous_epoch(time.monotonic())
             playback = self.source_diagnostics()
+            cached_bytes = self.total_bytes + self._previous_bytes
+            previous_segments = len(self._previous_epoch[2]) if self._previous_epoch else 0
             info = dict(**playback, ready=playback["buffer_state"] == "READY", delay_seconds=self.delay,
                         startup_reserve_seconds=self.startup_reserve,
                         recovery_mode=self._recovery_mode,
@@ -655,7 +824,9 @@ class Gateway:
                         seconds_since_client_manifest=round(time.time()-self.last_client_manifest_access, 1) if self.last_client_manifest_access else None,
                         seconds_since_client_segment=round(time.time()-self.last_client_segment_access, 1) if self.last_client_segment_access else None,
                         seconds_since_client_auth_failure=round(time.time()-self.last_client_auth_failure, 1) if self.last_client_auth_failure else None,
-                        cached_segments=len(self.cache), cached_mib=round(self.total_bytes / 1048576, 2),
+                        cached_segments=len(self.cache) + previous_segments, cached_bytes=cached_bytes,
+                        cached_mib=round(cached_bytes / 1048576, 2),
+                        previous_epoch_cached_segments=previous_segments,
                         errors=self.errors, slow_segments=self.slow_segments,
                          segment_transfer_samples=len(self.recent_segment_ratios),
                          segment_transfer_ratio=(sum(self.recent_segment_ratios) / len(self.recent_segment_ratios)
