@@ -1666,7 +1666,7 @@ class ThreeCabinetTests(unittest.TestCase):
             gw.latest = 120
             self.assertEqual(gw.published(commit=False)[0][0], 113)
             missing = gw.cache.pop(107)
-            self.assertEqual(mux._aligned_switch_window(gw, gw.published(commit=False)), [])
+            self.assertEqual(mux._aligned_switch_window(gw, gw.published(commit=False)), [(101, 6)])
             gw.cache[107] = missing
             for seq in range(108, 121):
                 gw.cache.move_to_end(seq)
@@ -1681,6 +1681,276 @@ class ThreeCabinetTests(unittest.TestCase):
             sequence += 1
             now += 6
         self.assertIs(mux.source_stream, backup)
+
+    def test_adaptive_keeps_proven_reserve_over_faster_unaligned_candidate(self):
+        tokens, managers = self.adaptive_setup()
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        primary, fast, aligned = (dict(candidates)[i] for i in (1, 2, 3))
+        self.fill_cache(primary, "home")
+        t = time.monotonic()
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        anchor = mux.history[-1]
+        self.fill_cache(fast, "unrelated")
+        self.fill_cache(aligned, "continuation")
+        with aligned.gateway.lock:
+            aligned.gateway.cache[0] = (anchor.duration, anchor.content)
+        tuning = next(tuning for tuning in self.registry.tunings.values() if tuning.mux is mux)
+        pool = self.registry.adaptive_pool
+        with self.registry.lock, patch.object(pool, "_quality", side_effect=lambda slot, w, h: (
+                True, True, slot == 2)):  # Both are ready and stable; slot 2 is faster.
+            tuning.adaptive_probe_until = t
+            pool._settle(tuning, t)
+        self.assertEqual(set(tuning.sources), {1, 3})
+        self.assertIs(tuning.sources[3][1], aligned)
+        self.assertFalse(aligned.gateway.stop.is_set())
+
+    def test_adaptive_failover_preserves_segments_and_other_tv_over_http(self):
+        tokens, managers = self.adaptive_setup(multi=True)
+        self.store.update(1, "TV 1", max_streams=2)
+        owner = self.registry.resolve(tokens[1])[0]
+        first, second = owner.order
+        east, east_workers = self.registry.failover_for(tokens[1], first, player="east")
+        west, west_workers = self.registry.failover_for(tokens[1], second, player="west")
+        main, reserve = dict(east_workers)[1], dict(east_workers)[2]
+        other = dict(west_workers)[1]
+        self.assertTrue(all(w.gateway.verify_sequence_restarts for w in (main, reserve, other)))
+        self.fill_cache(main, "east")
+        self.fill_cache(other, "west")
+        first_status, first_manifest = self.fetch_manifest(tokens[1], first, "east")
+        second_status, second_manifest = self.fetch_manifest(tokens[1], second, "west")
+        self.assertEqual((first_status, second_status), (200, 200))
+        self.assertIs(east.source_stream, main)
+        self.assertIs(west.source_stream, other)
+        before = east.next_sequence
+        old_segment = next(row for row in first_manifest.splitlines() if row.startswith("/"))
+        old_status, old_video = self.fetch_tv_url(self.base + old_segment)
+        self.assertEqual(old_status, 200)
+        self.assertTrue(old_video.startswith("east-"))
+        self.fill_cache(reserve, "unrelated")
+        now = time.monotonic()
+        east.last_progress = east.last_switch = now - 20
+        self.assertEqual(self.fetch_manifest(tokens[1], first, "east"), (200, first_manifest))
+        self.assertEqual(east.next_sequence, before)
+        self.assertIs(east.source_stream, main)
+        anchor = east.history[-1]
+        self.fill_cache(reserve, "after")
+        with reserve.gateway.lock:
+            reserve.gateway.cache[0] = (anchor.duration, anchor.content)
+            reserve.gateway.recent_segment_ratios.extend([0.3, 0.4, 0.3])
+        self.assertTrue(east._health(reserve)["stable"])
+        self.assertFalse(east._health(reserve)["switch_ready"])
+        def manifest_rows(manifest):
+            return [row for row in manifest.splitlines() if row.startswith("/")]
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            results = list(requests.map(lambda args: self.fetch_manifest(tokens[1], *args),
+                                        [(first, "east"), (second, "west")]))
+        self.assertEqual([status for status, _ in results], [200, 200])
+        self.assertEqual(results[1][1], second_manifest)
+        self.assertIs(west.source_stream, other)
+        self.assertFalse(other.gateway.stop.is_set())
+        self.assertIs(east.source_stream, reserve)
+        self.assertEqual(manifest_rows(results[0][1])[:len(manifest_rows(first_manifest))],
+                         manifest_rows(first_manifest))
+        appended = [self.fetch_tv_url(self.base + row)
+                    for row in manifest_rows(results[0][1])[len(manifest_rows(first_manifest)):]]
+        self.assertEqual(appended, [(200, f"after-{n}") for n in range(1, 6)])
+        self.assertEqual(self.fetch_tv_url(self.base + old_segment), (200, old_video))
+
+    def test_adaptive_stall_probes_free_cdn_without_dropping_playing_worker(self):
+        tokens, _ = self.adaptive_setup()
+        owner = self.registry.resolve(tokens[1])[0]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="parents")
+        primary, unrelated = (dict(candidates)[slot] for slot in (1, 2))
+        tuning = next(tuning for tuning in self.registry.tunings.values() if tuning.mux is mux)
+        pool = self.registry.adaptive_pool
+        now = time.monotonic()
+        self.fill_cache(primary, "primary")
+        self.fill_cache(unrelated, "unrelated")
+        mux.playlist(tokens[1], [(1, primary)], now=now, align_switch=True)
+        before = mux.next_sequence
+        with self.registry.lock:
+            for slot in list(tuning.sources):
+                if slot not in (1, 2):
+                    tuning.reserve_retry_after[slot] = now + 120
+                    pool._drop(tuning, slot, "PROBE_LOST")
+            tuning.adaptive_probe_until = now
+            pool.playlist(tuning, tokens[1], now)
+            self.assertEqual(set(tuning.sources), {1, 2})
+            pool.playlist(tuning, tokens[1], now + 30)
+            self.assertEqual(set(tuning.sources), {1, 4})
+            self.assertTrue(unrelated.gateway.stop.is_set())
+            self.assertFalse(primary.gateway.stop.is_set())
+            self.assertEqual(mux.next_sequence, before)
+            backup = tuning.sources[4][1]
+            self.fill_cache(backup, "continuation")
+            with backup.gateway.lock:
+                anchor = mux.history[-1]
+                backup.gateway.cache[0] = (anchor.duration, anchor.content)
+            pool.playlist(tuning, tokens[1], now + 31)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [f"continuation-{i}".encode() for i in range(1, 6)])
+
+    def test_adaptive_recovers_from_stopped_source_with_two_unaligned_reserves(self):
+        tokens, _ = self.adaptive_setup()
+        tokens[5] = self.configure_backup(5)
+        owner = self.registry.resolve(tokens[1])[0]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="parents")
+        primary = dict(candidates)[1]
+        tuning = next(tuning for tuning in self.registry.tunings.values() if tuning.mux is mux)
+        pool = self.registry.adaptive_pool
+        t = time.monotonic()
+        self.fill_cache(primary, "primary")
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        before = mux.next_sequence
+        anchor = mux.history[-1]
+        for slot in (2, 3):
+            self.fill_cache(dict(candidates)[slot], f"unrelated-{slot}")
+            dict(candidates)[slot].upstream_started_at = t
+        with self.registry.lock:
+            tuning.adaptive_probe_until = t
+            tuning.reserve_retry_after[1] = t + 120
+            tuning.reserve_retry_after[4] = t + 120
+            pool._drop(tuning, 1, "WORKER_STOPPED")
+            pool.playlist(tuning, tokens[1], t + 30)
+            self.assertIn(5, tuning.sources)
+            self.assertEqual(len(tuning.sources), 2)
+            self.assertEqual(mux.next_sequence, before)
+            backup = tuning.sources[5][1]
+            self.fill_cache(backup, "continuity")
+            with backup.gateway.lock:
+                backup.gateway.cache[0] = (anchor.duration, anchor.content)
+            pool.playlist(tuning, tokens[1], t + 31)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [f"continuity-{i}".encode() for i in range(1, 6)])
+
+    def test_adaptive_small_sequence_reset_cannot_skip_footage_over_http(self):
+        tokens, managers = self.adaptive_setup(multi=True)
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        gw = dict(candidates)[1].gateway
+        gw.delay = gw.startup_reserve = 0
+
+        def update(stream, start, end):
+            manifest = (f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{start}\n"
+                        + "".join(f"#EXTINF:6,\n{stream}-{i}.ts\n" for i in range(start, end + 1)))
+            with patch.object(gw, "_upstream", side_effect=lambda operation, url, *_: (
+                    (manifest, "https://provider.invalid/live/index.m3u8")
+                    if operation.__name__ == "media_manifest"
+                    else (url.rsplit("/", 1)[-1].removesuffix(".ts").encode(), 0.02))):
+                gw.cycle()
+
+        update("old", 0, 5)
+        status, original = self.fetch_manifest(tokens[1], cid, "parents")
+        self.assertEqual(status, 200)
+        prior_edge = next(row for row in reversed(original.splitlines()) if row.startswith("/"))
+        self.assertEqual(self.fetch_tv_url(self.base + prior_edge), (200, "old-5"))
+        before = mux.next_sequence
+        update("reset", 1, 3)
+        self.assertEqual(gw.cache_epoch, 0)
+        self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents"), (200, original))
+        update("reset", 1, 6)
+        self.assertEqual(gw.cache_epoch, 1)
+        self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents"), (200, original))
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(self.fetch_tv_url(self.base + prior_edge), (200, "old-5"))
+
+    def test_adaptive_restart_drains_buffer_before_aligned_reserve_over_http(self):
+        self.check_adaptive_restart_reserve_handoff(align_immediately=False)
+
+    def test_adaptive_restart_uses_available_handoff_before_draining_over_http(self):
+        self.check_adaptive_restart_reserve_handoff(align_immediately=True)
+
+    def check_adaptive_restart_reserve_handoff(self, *, align_immediately):
+        tokens, managers = self.adaptive_setup(multi=True)
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        home, reserve = (dict(candidates)[slot] for slot in (1, 2))
+        gw = home.gateway
+        gw.delay, gw.startup_reserve = 18, 0
+
+        def update(stream, start, end):
+            manifest = (f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{start}\n"
+                        + "".join(f"#EXTINF:6,\n{stream}-{i}.ts\n" for i in range(start, end + 1)))
+            with patch.object(gw, "_upstream", side_effect=lambda operation, url, *_: (
+                    (manifest, "https://provider.invalid/live/index.m3u8")
+                    if operation.__name__ == "media_manifest"
+                    else (url.rsplit("/", 1)[-1].removesuffix(".ts").encode(), 0.02))):
+                gw.cycle()
+
+        def last_video():
+            status, manifest = self.fetch_manifest(tokens[1], cid, "parents")
+            self.assertEqual(status, 200)
+            path = next(row for row in reversed(manifest.splitlines()) if row.startswith("/"))
+            return self.fetch_tv_url(self.base + path)
+
+        update("old", 0, 11)
+        self.assertEqual(last_video(), (200, "old-8"))
+        self.fill_cache(reserve, "next")
+        with reserve.gateway.lock:
+            reserve.gateway.cache[0] = (6, b"old-8" if align_immediately else b"old-11")
+        update("restart", 1, 6)
+        update("restart", 7, 12)
+        self.assertEqual(gw.cache_epoch, 1)
+        # Another reset occurs before the TV polls the first new epoch.
+        update("restart-again", 1, 6)
+        update("restart-again", 7, 13)
+        self.assertEqual(gw.cache_epoch, 2)
+        if align_immediately:
+            self.assertEqual(last_video(), (200, "next-5"))
+            self.assertIs(mux.source_stream, reserve)
+            self.assertEqual([seg.content for seg in mux.history],
+                             [f"old-{i}".encode() for i in range(6, 9)]
+                             + [f"next-{i}".encode() for i in range(1, 6)])
+            return
+        self.assertEqual(last_video(), (200, "old-8"))
+        for seq in (9, 10, 11):
+            mux.last_progress -= 6.1
+            self.assertEqual(last_video()[0], 200)
+            self.assertIn(f"old-{seq}".encode(), [seg.content for seg in mux.history])
+        mux.last_progress -= 25
+        mux.last_switch -= 25
+        self.assertEqual(last_video(), (200, "next-5"))
+        self.assertEqual([seg.content for seg in mux.history],
+                         [f"old-{i}".encode() for i in range(6, 12)]
+                         + [f"next-{i}".encode() for i in range(1, 6)])
+
+    def test_adaptive_delay_retains_next_tv_fragment_not_live_tail(self):
+        tokens, managers = self.adaptive_setup(multi=True)
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        home, reserve = (dict(candidates)[slot] for slot in (1, 2))
+        gw = home.gateway
+        gw.delay, gw.startup_reserve, gw.require_startup_reserve = 90, 30, True
+        pad = b"x" * (5 * 1024 * 1024 // 2)
+
+        def update(stream, start, end):
+            manifest = (f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{start}\n"
+                        + "".join(f"#EXTINF:6,\n{stream}-{i}.ts\n" for i in range(start, end + 1)))
+
+            def upstream(op, url, *_):
+                if op.__name__ == "media_manifest":
+                    return manifest, "https://provider.invalid/live/index.m3u8"
+                name = url.rsplit("/", 1)[-1].removesuffix(".ts").encode()
+                return name + (pad if stream == "old" else b""), 0.02
+
+            with patch.object(gw, "_upstream", side_effect=upstream):
+                gw.cycle()
+
+        update("old", 0, 20)
+        self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents")[0], 200)
+        self.assertTrue(mux.history[-1].content.startswith(b"old-5"))
+        self.fill_cache(reserve, "next")
+        with reserve.gateway.lock:
+            reserve.gateway.cache[0] = (6, b"old-6" + pad)
+        update("restart", 12, 16)
+        update("restart", 16, 21)
+        self.assertEqual(gw.cache_epoch, 1)
+        mux.last_progress -= 6.1
+        self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents")[0], 200)
+        self.assertTrue(any(seg.content.startswith(b"old-6") for seg in mux.history))
 
     def test_adaptive_retry_only_extends_for_rotation_during_manifest(self):
         tokens, managers = self.adaptive_setup()
@@ -1726,12 +1996,16 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertIs(mux.source_stream, main)
         self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
         self.assertEqual(mux.switches, 0)
-        # An actual outage can still recover on a stable CDN lacking a
-        # byte-identical anchor. The decoder gets a discontinuity marker.
+        # Even a genuine outage must not publish an unknown programme offset.
         mux.last_progress = now - 100
+        before = mux.next_sequence
+        previous = list(mux.history)
         self.assertIsNotNone(mux.playlist(tokens[1], [(2, backup)], now=now, align_switch=True))
-        self.assertIs(mux.source_stream, backup)
-        self.assertEqual(mux.switches, 1)
+        self.assertIs(mux.source_stream, main)
+        self.assertEqual(mux.switches, 0)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.history, previous)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
 
     def check_adaptive_race_and_reclaim(self, multi):
         tokens, managers = self.adaptive_setup(multi)

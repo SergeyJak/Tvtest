@@ -240,7 +240,8 @@ class MultiGateway:
         # identical channels watched through separate subscription cabinets.
         return cid if self.profile_slot == 1 else f"p{self.profile_slot}:{cid}"
 
-    def _new_stream(self, channel: Channel, pinned: bool, standby: bool = False, wait_for=None) -> ActiveStream:
+    def _new_stream(self, channel: Channel, pinned: bool, standby: bool = False, wait_for=None,
+                    *, verify_sequence_restarts: bool = False) -> ActiveStream:
         def refresh() -> str:
             text = private_playlist_text(self.path, self.private_url, self.timeout)
             updated = next((c for c in channels_from_text(text)
@@ -262,19 +263,24 @@ class MultiGateway:
                           fast_start=not pinned,
                           require_startup_reserve=self.require_startup_reserve,
                           on_event=record_event if self.telemetry else None)
+        gateway.verify_sequence_restarts = verify_sequence_restarts
         # The callback belongs to the gateway; a strong reference would retain its cache.
         gateway_ref = weakref.ref(gateway)
         return ActiveStream(channel, gateway, pinned, standby, self.session_slots, wait_for)
 
     def start(self, cid: str, *, pinned: bool = False, standby: bool = False,
               denial: dict | None = None, superseded=None, protected=(),
-              count_denial: bool = True, external_reserve=None) -> ActiveStream | None:
+              count_denial: bool = True, external_reserve=None,
+              verify_sequence_restarts: bool = False) -> ActiveStream | None:
         """Start a requested channel; do not silently evict active viewers."""
         with self.lock:
             if self.stop.is_set() or cid not in self.channels:
                 return None
             if cid in self.active:
                 stream = self.active[cid]
+                if verify_sequence_restarts:
+                    with stream.gateway.lock:
+                        stream.gateway.verify_sequence_restarts = True
                 # Background probes cannot extend a real viewer's lifetime.
                 # Otherwise an abandoned VF session fills the one-stream cap
                 # forever while the primary TV periodically probes backups.
@@ -333,7 +339,8 @@ class MultiGateway:
                     return None
                 try:
                     stream = self._new_stream(self.channels[cid], pinned, standby,
-                                              old.finished if transfer else None)
+                                              old.finished if transfer else None,
+                                              verify_sequence_restarts=verify_sequence_restarts)
                 except BaseException:
                     if slots and not transfer:
                         slots.release()

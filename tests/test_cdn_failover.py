@@ -17,6 +17,12 @@ class FakeGateway:
         self.segments = [(100, 6.0), (101, 6.0), (102, 6.0)]
         self.payload = {seq: f"{label}-{seq}".encode() for seq, _ in self.segments}
 
+    def note_adaptive_cursor(self, epoch, last):
+        self.adaptive_cursor = (epoch, last)
+
+    def previous_epoch_segments(self, epoch, after):
+        return [row for row in getattr(self, "previous_rows", {}).get(epoch, []) if row[0] > after]
+
     def published(self, commit=True):
         return list(self.segments)
 
@@ -51,6 +57,215 @@ class MultiCdnTests(unittest.TestCase):
             "segment_transfer_min_ratio": min(ratios, default=None),
             "target_duration_seconds": 6, "errors": errors,
         }).encode()
+
+    @staticmethod
+    def adaptive_window(stream, rows, visible=None):
+        gateway = stream.gateway
+        gateway.cache = {seq: (6.0, payload) for seq, payload in rows}
+        gateway.payload = {seq: payload for seq, payload in rows}
+        gateway.segments = [(seq, 6.0) for seq, _ in rows
+                            if visible is None or seq in visible]
+
+    def test_adaptive_same_source_gap_waits_then_bridges_without_skipping(self):
+        mux = FailoverMux()
+        source = FakeStream("home")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        candidates = [(1, source)]
+        mux.playlist("tv", candidates, now=100, align_switch=True)
+        before = mux.next_sequence
+        # Current live window starts two segments after our published cursor.
+        rows = [(104, b"e"), (105, b"f"), (106, b"g")]
+        self.adaptive_window(source, rows)
+        mux.playlist("tv", candidates, now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_SOURCE_GAP")
+        self.adaptive_window(source, [(103, b"d")] + rows, visible={104, 105, 106})
+        mux.playlist("tv", candidates, now=136, align_switch=True)
+        self.assertEqual(mux.segment_record(before).content, b"d")
+        mux.playlist("tv", candidates, now=142, align_switch=True)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [b"d", b"e", b"f", b"g"])
+        self.assertFalse(any(x.discontinuity for x in mux.history if x.number >= before))
+
+    def test_adaptive_epoch_reset_waits_for_verified_anchor(self):
+        mux = FailoverMux()
+        source = FakeStream("home")
+        candidates = [(1, source)]
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", candidates, now=100, align_switch=True)
+        before = mux.next_sequence
+        source.gateway.cache_epoch += 1
+        self.adaptive_window(source, [(1, b"x"), (2, b"y"), (3, b"z")])
+        mux.playlist("tv", candidates, now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+        self.adaptive_window(source, [(4, b"c"), (5, b"d"), (6, b"e"), (7, b"f")])
+        mux.playlist("tv", candidates, now=136, align_switch=True)
+        appended = [x for x in mux.history if x.number >= before]
+        self.assertEqual([x.content for x in appended], [b"d", b"e", b"f"])
+        self.assertTrue(appended[0].discontinuity)
+        self.assertEqual(mux.switches, 0)
+
+    def test_adaptive_outage_resumes_only_when_backup_has_anchor(self):
+        mux = FailoverMux()
+        a, b = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(a, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, a)], now=100, align_switch=True)
+        before = mux.next_sequence
+        self.adaptive_window(b, [(200, b"x"), (201, b"y"), (202, b"z")])
+        mux.playlist("tv", [(2, b)], now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.switches, 0)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+        self.adaptive_window(b, [(210, b"c"), (211, b"d"), (212, b"e"), (213, b"f")])
+        mux.playlist("tv", [(2, b)], now=136, align_switch=True)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [b"d", b"e", b"f"])
+        self.assertEqual(mux.source_slot, 2)
+        self.assertEqual(mux.switches, 1)
+
+    def test_adaptive_unique_anchor_is_not_proof_if_following_video_repeats(self):
+        mux = FailoverMux()
+        source, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        before = mux.next_sequence
+        # The anchor is unique, but the next sequence is footage we displayed.
+        self.adaptive_window(backup, [(217, b"c"), (218, b"b"), (219, b"d")])
+        mux.playlist("tv", [(2, backup)], now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertIs(mux.source_stream, source)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+
+    def test_adaptive_checks_replay_after_first_cached_bridge(self):
+        mux = FailoverMux()
+        source, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        self.adaptive_window(backup, [(200, b"c"), (201, b"d"), (202, b"b"),
+                                      (203, b"e"), (204, b"f"), (205, b"g")],
+                             visible={203, 204, 205})
+        # Identical transport bytes are still a repeat with a different EXTINF.
+        backup.gateway.cache[202] = (6.2, b"b")
+        mux.playlist("tv", [(2, backup)], now=130, align_switch=True)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual(mux.history[-1].content, b"d")
+        before = mux.next_sequence
+        mux.playlist("tv", [(2, backup)], now=136, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.backup_blocker, "REPEATED_SOURCE_SEGMENT")
+
+    def test_adaptive_low_headroom_can_join_after_loss_but_not_electively(self):
+        for outage in ("missing", "stalled"):
+            with self.subTest(outage=outage):
+                mux = FailoverMux()
+                home, backup = FakeStream("home"), FakeStream("backup")
+                self.adaptive_window(home, [(100, b"a"), (101, b"b"), (102, b"c")])
+                self.adaptive_window(backup, [(200, b"c"), (201, b"d"), (202, b"e")])
+                self.quality(backup, buffer=0)
+                mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+                self.quality(home, buffer=0, ratios=(1.1, 1.1, 1.1))
+                mux.last_switch = 0  # Exercise elective pressure, not cooldown.
+                self.assertTrue(mux.has_aligned_reserve(backup))
+                mux.playlist("tv", [(1, home), (2, backup)], now=104, align_switch=True)
+                self.assertIs(mux.source_stream, home)
+                candidates = [(2, backup)] if outage == "missing" else [(1, home), (2, backup)]
+                mux.playlist("tv", candidates, now=124, align_switch=True)
+                self.assertIs(mux.source_stream, backup)
+                self.assertEqual([seg.content for seg in mux.history], [b"a", b"b", b"c", b"d", b"e"])
+
+    def test_adaptive_publishes_verified_prefix_before_later_repeat(self):
+        mux = FailoverMux()
+        home, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(home, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+        self.adaptive_window(backup, [(200, b"c"), (201, b"d"), (202, b"e"),
+                                      (203, b"b"), (204, b"future")])
+        mux.playlist("tv", [(2, backup)], now=130, align_switch=True)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([seg.content for seg in mux.history], [b"a", b"b", b"c", b"d", b"e"])
+        original = list(mux.history)
+        mux.playlist("tv", [(2, backup)], now=136, align_switch=True)
+        self.assertEqual(mux.history, original)
+        self.assertEqual(mux.backup_blocker, "REPEATED_SOURCE_SEGMENT")
+
+    def test_adaptive_rejects_replay_from_retired_segment_cache(self):
+        mux = FailoverMux()
+        home, backup = FakeStream("home"), FakeStream("backup")
+        first = [(n, bytes([n])) for n in range(1, 4)]
+        self.adaptive_window(home, first)
+        mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+        self.adaptive_window(home, first + [(n, bytes([n])) for n in range(4, 17)])
+        mux.playlist("tv", [(1, home)], now=112, align_switch=True)
+        old = mux.segment_record(3)
+        self.assertIn(3, mux.retired)
+        self.assertNotIn(old, mux.history)
+        before = mux.next_sequence
+        anchor = mux.history[-1]
+        self.adaptive_window(backup, [(200, anchor.content), (201, old.content), (202, b"future")])
+        mux.playlist("tv", [(2, backup)], now=140, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertIs(mux.source_stream, home)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+
+    def test_adaptive_plays_cached_prefix_before_later_hole(self):
+        mux = FailoverMux()
+        source, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(source, [(1, b"a"), (2, b"b"), (3, b"c")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        self.adaptive_window(backup, [(100, b"c"), (101, b"d"), (102, b"e"),
+                                      (104, b"future-a"), (105, b"future-b"), (106, b"future-c")],
+                             visible={104, 105, 106})
+        mux.playlist("tv", [(2, backup)], now=130, align_switch=True)
+        self.assertEqual(mux.history[-1].content, b"d")
+        mux.playlist("tv", [(2, backup)], now=131, align_switch=True)
+        self.assertEqual(mux.history[-1].content, b"d")
+        mux.playlist("tv", [(2, backup)], now=136, align_switch=True)
+        self.assertEqual(mux.history[-1].content, b"e")
+        mux.playlist("tv", [(2, backup)], now=142, align_switch=True)
+        self.assertEqual([seg.content for seg in mux.history], [b"a", b"b", b"c", b"d", b"e"])
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_SOURCE_GAP")
+
+    def test_adaptive_drains_previous_epoch_before_looking_for_replacement(self):
+        mux = FailoverMux()
+        home, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(home, [(6, b"h6"), (7, b"h7"), (8, b"h8")])
+        mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+        home.gateway.previous_rows = {0: [(9, 6, b"h9"), (10, 6, b"h10"), (11, 6, b"h11")]}
+        home.gateway.cache_epoch = 1
+        self.adaptive_window(home, [(1, b"x"), (2, b"y"), (3, b"z")])
+        self.adaptive_window(backup, [(50, b"h11"), (51, b"n1"), (52, b"n2")])
+        candidates = [(1, home), (2, backup)]
+        mux.playlist("tv", candidates, now=104, align_switch=True)
+        self.assertEqual(mux.history[-1].content, b"h8")
+        for now, expected in ((106, b"h9"), (112, b"h10"), (118, b"h11")):
+            mux.playlist("tv", candidates, now=now, align_switch=True)
+            self.assertEqual(mux.history[-1].content, expected)
+            self.assertIs(mux.source_stream, home)
+            self.assertEqual(home.gateway.adaptive_cursor, (0, int(expected[1:])))
+            self.assertFalse(mux.history[-1].discontinuity)
+        mux.playlist("tv", candidates, now=140, align_switch=True)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual(home.gateway.adaptive_cursor, (None, None))
+        self.assertEqual(backup.gateway.adaptive_cursor, (0, 52))
+        self.assertEqual([seg.content for seg in mux.history],
+                         [b"h6", b"h7", b"h8", b"h9", b"h10", b"h11", b"n1", b"n2"])
+
+    def test_adaptive_handoff_uses_current_anchor_before_draining_past_it(self):
+        mux = FailoverMux()
+        home, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(home, [(14, b"h14"), (15, b"h15"), (16, b"h16")])
+        mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+        home.gateway.previous_rows = {0: [(17, 6, b"h17"), (18, 6, b"h18"), (19, 6, b"h19")]}
+        home.gateway.cache_epoch = 1
+        self.adaptive_window(home, [(1, b"x"), (2, b"y"), (3, b"z")])
+        # Only the TV's current anchor appears in the independent CDN.
+        self.adaptive_window(backup, [(50, b"h16"), (51, b"n17"), (52, b"n18")])
+        self.quality(backup, buffer=0)
+        mux.playlist("tv", [(1, home), (2, backup)], now=106, align_switch=True)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([seg.content for seg in mux.history], [b"h14", b"h15", b"h16", b"n17", b"n18"])
+        self.assertEqual(mux.switch_events[-1]["reason"], "SOURCE_RESTARTED")
 
     def test_quality_start_uses_ready_backup_without_waiting_for_home(self):
         mux = FailoverMux()
