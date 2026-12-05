@@ -127,12 +127,14 @@ class FailoverMux:
             "slow_segments": data.get("slow_segments"),
         }
 
-    def _alternates(self, streams, usage: dict[int, int], *, allow_fresh_start=False):
+    def _alternates(self, streams, usage: dict[int, int], *, allow_fresh_start=False,
+                    recovering_continuously=False):
         """Choose stable alternatives; home breaks a speed tie."""
         eligible = [slot for slot, stream in streams.items()
                     if stream is not self.source_stream
                     and self.source_health[slot]["stable"]
-                    and (self.source_slot is None or self.source_health[slot]["switch_ready"])
+                    and (self.source_slot is None or recovering_continuously
+                         or self.source_health[slot]["switch_ready"])
                     and (slot == self.home_slot or
                          usage.get(slot, 0) < MAX_GUESTS_PER_SOURCE)]
 
@@ -248,7 +250,7 @@ class FailoverMux:
             if (not following or following[0][0] != previous + 1
                     or any(b[0] != a[0] + 1 for a, b in zip(following, following[1:]))):
                 return []
-            return following if self._new_video(gateway, following) else []
+            return self._new_video_prefix(gateway, following)
         if matches:
             return []
         # An alternative that contains previously issued video but not our
@@ -258,15 +260,16 @@ class FailoverMux:
             return []
         return None
 
-    def _new_video(self, gateway, window) -> bool:
-        """Reject exact replays in the current virtual window and incoming batch."""
+    def _new_video_prefix(self, gateway, window):
+        """Publish only consecutive new video, including while old bytes are retained."""
         seen = {entry.content for entry in self.history}
-        for seq, _ in window:
+        seen.update(entry.content for _, entry in self.retired.values())
+        for index, (seq, _) in enumerate(window):
             cached = gateway.cache.get(seq)
             if cached is None or not cached[1] or cached[1] in seen:
-                return False
+                return window[:index]
             seen.add(cached[1])
-        return True
+        return window
 
     def has_aligned_reserve(self, stream) -> bool:
         """Check whether a standby can continue now, without publishing to the TV."""
@@ -332,9 +335,11 @@ class FailoverMux:
             if align_switch and window:
                 # A bridge may release one segment at a time. Recheck each
                 # later batch even after the initial CDN boundary was accepted.
-                if self.history and aligned is None and not self._new_video(gateway, window):
-                    self.backup_blocker = "REPEATED_SOURCE_SEGMENT"
-                    return False
+                if self.history and aligned is None:
+                    window = self._new_video_prefix(gateway, window)
+                    if not window:
+                        self.backup_blocker = "REPEATED_SOURCE_SEGMENT"
+                        return False
                 committed = gateway.published()
                 if not committed or committed[-1][0] < window[-1][0]:
                     return False
@@ -414,7 +419,11 @@ class FailoverMux:
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
                           "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
-                for slot in self._alternates(sources, usage, allow_fresh_start=allow_fresh_start):
+                # A verified playable next segment beats waiting for more
+                # headroom after loss. Elective switches keep the buffer gate.
+                recovering = align_switch and (needs_replacement or stalled)
+                for slot in self._alternates(sources, usage, allow_fresh_start=allow_fresh_start,
+                                             recovering_continuously=recovering):
                     # Adaptive continuity is required even in a real outage.
                     # Keep published video instead of silently skipping.
                     if self._publish_from(slot, sources[slot], now, reason=reason,

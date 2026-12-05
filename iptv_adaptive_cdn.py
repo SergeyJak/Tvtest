@@ -186,7 +186,7 @@ class AdaptivePool:
                     manager.draining_reserves.add(existing)
                     existing.close()
                     del manager.active[cid]
-            worker = manager.start(cid, standby=True, count_denial=False)
+            worker = manager.start(cid, standby=True, count_denial=False, verify_sequence_restarts=True)
             if worker is None:
                 return False
             tuning.sources[slot] = (manager, worker)
@@ -362,7 +362,7 @@ class AdaptivePool:
                     quality = self._quality(*item, mux.home_slot)
                     # A fast but unrelated live edge cannot safely recover a
                     # stalled TV. Prefer a ready standby that can actually join.
-                    return quality[0] and mux.has_aligned_reserve(item[1]), quality
+                    return quality[1] and mux.has_aligned_reserve(item[1]), quality
 
                 keep = {slot for slot, _ in sorted(others, key=reserve_rank, reverse=True)[:reserve_count]}
                 for slot, _ in others:
@@ -376,7 +376,7 @@ class AdaptivePool:
                 if slot not in tuning.sources:
                     continue
                 health = FailoverMux._health(worker)
-                if health["switch_ready"]:
+                if health["switch_ready"] or (health["stable"] and mux.has_aligned_reserve(worker)):
                     tuning.adaptive_bad_since.pop(slot, None)
                 elif now - tuning.adaptive_bad_since.setdefault(slot, now) >= BAD_RESERVE_SECONDS:
                     tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
@@ -407,7 +407,7 @@ class AdaptivePool:
                      and not worker.pinned and not worker.pending_requests
                      and worker.upstream_started_at is not None
                      and now - worker.upstream_started_at >= wait
-                     and FailoverMux._health(worker)["switch_ready"]
+                     and FailoverMux._health(worker)["stable"]
                      and not mux.has_aligned_reserve(worker)]
         if not unaligned:
             return

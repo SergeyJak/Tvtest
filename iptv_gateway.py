@@ -7,6 +7,7 @@ No subscriptions or upstream URLs are ever printed or saved.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import math
@@ -132,7 +133,8 @@ class Gateway:
                  refresh_cooldown: float = 20, startup_reserve: float | None = None,
                  fast_start: bool = False,
                  on_event: Callable[[str, str, float | None], None] | None = None,
-                 require_startup_reserve: bool = False, upstream_slots=None):
+                 require_startup_reserve: bool = False, upstream_slots=None,
+                 verify_sequence_restarts: bool = False):
         self.upstream_slots = upstream_slots
         self._url = url
         self.source_refresher = source_refresher
@@ -155,6 +157,11 @@ class Gateway:
         self.max_bytes, self.max_segment = max_bytes, max_segment
         self.lock = threading.RLock()
         self.cache_epoch = 0
+        # The adaptive mux uses cache epochs to reject unproved source
+        # boundaries. Native playback keeps its existing reset policy.
+        self.verify_sequence_restarts = verify_sequence_restarts
+        self._segment_refs: dict[int, tuple[bytes, bytes]] = {}
+        self._small_rollback_edge: int | None = None
         self.cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
         self.total_bytes = 0
         self.latest = None
@@ -306,6 +313,87 @@ class Gateway:
         data = fetch_segment(url, self.timeout, self.max_segment)
         return data, time.monotonic() - start
 
+    @staticmethod
+    def _segment_ref(url: str) -> tuple[bytes, bytes]:
+        # Keep neither signed URLs nor account tokens in the cache metadata.
+        # A query-only signature rotation is not itself a feed restart.
+        path = urllib.parse.urlsplit(url).path
+        return hashlib.sha256(path.encode()).digest(), hashlib.sha256(url.encode()).digest()
+
+    def _reset_cache_epoch(self) -> None:
+        self.cache_epoch += 1
+        self.cache.clear()
+        self._segment_refs.clear()
+        self._small_rollback_edge = None
+        self.recent_segment_ratios.clear()
+        self.total_bytes = 0
+        self.latest = None
+        self.last_published_seq = None
+        self._published_start = None
+        self._last_published_at = None
+        self._recovery_mode = False
+
+    def _verify_reused_sequences(self, listed: list[Segment]):
+        """Before appending, disambiguate a reused sequence from an old playlist.
+
+        Returns (accept_manifest, reset_epoch, fetched_samples). An unpublished
+        lookup is bounded to two overlaps per poll; keep the old cache if
+        their bytes cannot yet be verified. No I/O while holding the cache lock.
+        """
+        edge = listed[-1].sequence
+        with self.lock:
+            latest = self.latest
+            if (not self.verify_sequence_restarts or self._pending_source_reset
+                    or latest is None or edge < latest - 10):
+                return True, False, {}
+            prior_lower = self._small_rollback_edge
+            if edge < latest:
+                self._small_rollback_edge = edge
+                if prior_lower is None or edge <= prior_lower:
+                    return False, False, {}
+            epoch = self.cache_epoch
+            probes = []
+            for segment in reversed(listed):
+                cached = self.cache.get(segment.sequence)
+                previous = self._segment_refs.get(segment.sequence)
+                if cached is None or previous is None:
+                    continue
+                new = self._segment_ref(segment.url)
+                changed = new[0] != previous[0] or (prior_lower is not None and new[1] != previous[1])
+                # The provider may reuse the exact same URI after numbering
+                # restarts. After a rollback, verify the newest common bytes
+                # even if the overlap URLs look unchanged.
+                if changed or (prior_lower is not None and not probes):
+                    probes.append((segment, cached[1], new))
+            if not probes:
+                # A manifest arriving after a rollback without any common
+                # cached identity does not yet establish continuity.
+                return edge >= latest and prior_lower is None, False, {}
+
+        samples = {}
+        for segment, previous_bytes, ref in probes[:2]:
+            if self.stop.is_set():
+                return False, False, {}
+            try:
+                payload, elapsed = self._upstream(self._read_segment, segment.url)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.IncompleteRead) as exc:
+                self.record_upstream_failure("SEGMENT", exc, segment.sequence)
+                return False, False, {}
+            samples[segment.sequence] = (payload, elapsed)
+            with self.lock:
+                if self.cache_epoch != epoch or self._pending_source_reset:
+                    return False, False, {}
+                if payload != previous_bytes:
+                    # Reuse actual new bytes under the fresh epoch only.
+                    return True, True, samples
+                self._segment_refs[segment.sequence] = ref
+
+        with self.lock:
+            accepted = edge >= latest
+            if accepted:
+                self._small_rollback_edge = None
+        return accepted, False, {}
+
     def cycle(self):
         # 404/502 bursts used to poll a broken provider manifest every 2 sec.
         # Bound retries while still checking regularly for a recovered feed.
@@ -316,34 +404,22 @@ class Gateway:
             target, listed = parse_media(body, base)
             if not listed:
                 raise ValueError('empty_playlist')
+            accept, restarted, samples = self._verify_reused_sequences(listed)
             with self.lock:
-                if self._pending_source_reset:
-                    # Never mix identical HLS sequence numbers from two
-                    # upstream URLs. The old cache is kept until validation.
-                    self.cache_epoch += 1
-                    self.cache.clear()
-                    self.recent_segment_ratios.clear()
-                    self.total_bytes = 0
-                    self.latest = None
-                    self.last_published_seq = None
-                    self._published_start = None
-                    self._last_published_at = None
-                    self._recovery_mode = False
+                self.manifest_failure_streak = 0
+                self.manifest_backoff_until = 0.0
+                self.consecutive_manifest_404 = 0
+                if not accept:
+                    return
+                if self._pending_source_reset or restarted:
+                    # Never mix identical sequence numbers across feeds.
+                    self._reset_cache_epoch()
                     self._pending_source_reset = False
                     if not self.require_startup_reserve:
                         self._fast_start_at = time.monotonic() + 3.0
                     self.segment_failure_streak = 0
-                self.manifest_failure_streak = 0
-                self.manifest_backoff_until = 0.0
-                if self.latest is not None and listed[-1].sequence < self.latest - 10:
-                    self.cache_epoch += 1
-                    self.cache.clear()
-                    self.recent_segment_ratios.clear()
-                    self.total_bytes = 0
-                    self.last_published_seq = None
-                    self._published_start = None
-                    self._last_published_at = None
-                    self._recovery_mode = False
+                elif self.latest is not None and listed[-1].sequence < self.latest - 10:
+                    self._reset_cache_epoch()
                 if self.latest is None or self.latest != listed[-1].sequence:
                     self.last_progress = time.time()
                 self.latest = listed[-1].sequence
@@ -363,7 +439,8 @@ class Gateway:
                 if present:
                     continue
                 try:
-                    data, duration = self._upstream(self._read_segment, segment.url)
+                    sample = samples.get(segment.sequence)
+                    data, duration = sample if sample is not None else self._upstream(self._read_segment, segment.url)
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.IncompleteRead) as exc:
                     self.record_upstream_failure('SEGMENT', exc, segment.sequence)
                     with self.lock:
@@ -393,6 +470,7 @@ class Gateway:
                         self.recent_segment_ratios.append(duration / max(segment.duration, 0.001))
                         self.last_segment_download = time.time()
                         self.cache[segment.sequence] = (segment.duration, data)
+                        self._segment_refs[segment.sequence] = self._segment_ref(segment.url)
                         self.cache = OrderedDict(sorted(self.cache.items()))
                         self.total_bytes += len(data)
                     self._evict()
@@ -423,7 +501,8 @@ class Gateway:
     def _evict(self):
         duration = sum(item[0] for item in self.cache.values())
         while self.cache and (duration > max(self.delay + 150, 180) or self.total_bytes > self.max_bytes):
-            _, (seconds, data) = self.cache.popitem(last=False)
+            seq, (seconds, data) = self.cache.popitem(last=False)
+            self._segment_refs.pop(seq, None)
             duration -= seconds
             self.total_bytes -= len(data)
 
