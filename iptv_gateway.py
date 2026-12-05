@@ -363,19 +363,19 @@ class Gateway:
     def _retain_published_epoch(self, now: float) -> None:
         self._expire_previous_epoch(now)
         cursor = self._adaptive_cursor
-        if not self.verify_sequence_restarts or (cursor is not None and cursor[0] != self.cache_epoch):
+        if not self.verify_sequence_restarts or cursor is None:
+            # Nothing has been promised to a TV by this worker. Give the
+            # refreshed candidate the full budget to reach its startup buffer.
+            self._discard_previous_epoch()
+            return
+        if cursor[0] != self.cache_epoch:
             # A second reset can replace the unaligned candidate, but cannot
             # replace bytes from the older epoch this TV is still draining.
             return
         self._discard_previous_epoch()
         # Leave at least half the configured budget for the candidate.
         limit = min(self.max_bytes // 2, PREVIOUS_EPOCH_MAX_BYTES)
-        if cursor is None:
-            # Unclaimed workers retain a bounded suffix, as before. No
-            # viewer has a pinned cursor when their candidate is reset.
-            sequences = reversed(self.cache)
-        else:
-            sequences = iter(range(cursor[1] + 1, (next(reversed(self.cache), cursor[1])) + 1))
+        sequences = range(cursor[1] + 1, next(reversed(self.cache), cursor[1]) + 1)
         rows = OrderedDict()
         used = 0
         for seq in sequences:
@@ -385,8 +385,6 @@ class Gateway:
             rows[seq] = row
             used += len(row[1])
         if rows:
-            if cursor is None:
-                rows = OrderedDict(reversed(rows.items()))
             self._previous_epoch = (self.cache_epoch, now + max(self.delay + 150, 180), rows)
             self._previous_bytes = used
 

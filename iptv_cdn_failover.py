@@ -312,10 +312,6 @@ class FailoverMux:
             previous_epoch, last = self.published_cursors.get(stream, (epoch, None))
             reset = epoch != previous_epoch
             if reset:
-                if align_switch and not switching and self.history and last is not None:
-                    drained = self._drain_previous_epoch(slot, stream, previous_epoch, last, now)
-                    if drained is not None:
-                        return drained
                 last = None
             aligned = None
             # A replacement worker or a cache epoch reset has no comparable
@@ -405,6 +401,27 @@ class FailoverMux:
         self.last_progress = now
         return True
 
+    def _recover_epoch(self, slot, current, sources, usage, now):
+        """Take a proved live handoff before old footage moves past its anchor."""
+        cursor = self.published_cursors.get(current)
+        gateway = current.gateway
+        if not cursor or not self.history:
+            return False, False
+        previous_epoch, last = cursor
+        with gateway.lock:
+            if gateway.cache_epoch == previous_epoch:
+                return False, False
+        # The selected epoch is already gone, even if the restarted
+        # downloader reports healthy. Do not wait for the drain timer.
+        for reserve in self._alternates(sources, usage, recovering_continuously=True):
+            if self._publish_from(reserve, sources[reserve], now, reason="SOURCE_RESTARTED",
+                                  align_switch=True):
+                self.backup_blocker = None
+                return True, True
+        with gateway.lock:
+            drained = self._drain_previous_epoch(slot, current, previous_epoch, last, now)
+        return False, bool(drained)
+
     def playlist(self, token: str, candidates: list[tuple[int, object]], *,
                  now: float | None = None, usage: dict[int, int] | None = None,
                  allow_fresh_start: bool = False, align_switch: bool = False):
@@ -437,6 +454,9 @@ class FailoverMux:
             # age while that cache is still feeding the television.
             self.backup_blocker = None
             advanced = current is not None and self._publish_from(selected, current, now, align_switch=align_switch)
+            epoch_switched = False
+            if current is not None and align_switch and not advanced:
+                epoch_switched, advanced = self._recover_epoch(selected, current, sources, usage, now)
             # A single slow transfer is not an outage. Wait for the
             # published timeline to stop, accounting for long HLS segments.
             target = self.source_health[selected]["target_seconds"] if current is not None else 0
@@ -444,7 +464,7 @@ class FailoverMux:
             needs_replacement = current is None or (not fresh and not advanced and stalled)
             pressured = current is not None and self.source_health[selected]["pressured"]
             can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
-            if can_switch and (needs_replacement or stalled or pressured):
+            if not epoch_switched and can_switch and (needs_replacement or stalled or pressured):
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
                           "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
@@ -461,7 +481,7 @@ class FailoverMux:
                         break
                 else:
                     self.backup_blocker = self.backup_blocker or "NO_READY_BACKUP"
-            elif not can_switch and (needs_replacement or stalled or pressured):
+            elif not epoch_switched and not can_switch and (needs_replacement or stalled or pressured):
                 self.backup_blocker = self.backup_blocker or "SWITCH_COOLDOWN"
 
             if not self.history:

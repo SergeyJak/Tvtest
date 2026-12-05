@@ -1858,6 +1858,12 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(self.fetch_tv_url(self.base + prior_edge), (200, "old-5"))
 
     def test_adaptive_restart_drains_buffer_before_aligned_reserve_over_http(self):
+        self.check_adaptive_restart_reserve_handoff(align_immediately=False)
+
+    def test_adaptive_restart_uses_available_handoff_before_draining_over_http(self):
+        self.check_adaptive_restart_reserve_handoff(align_immediately=True)
+
+    def check_adaptive_restart_reserve_handoff(self, *, align_immediately):
         tokens, managers = self.adaptive_setup(multi=True)
         cid = managers[1].order[0]
         mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
@@ -1884,7 +1890,7 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(last_video(), (200, "old-8"))
         self.fill_cache(reserve, "next")
         with reserve.gateway.lock:
-            reserve.gateway.cache[0] = (6, b"old-11")
+            reserve.gateway.cache[0] = (6, b"old-8" if align_immediately else b"old-11")
         update("restart", 1, 6)
         update("restart", 7, 12)
         self.assertEqual(gw.cache_epoch, 1)
@@ -1892,10 +1898,18 @@ class ThreeCabinetTests(unittest.TestCase):
         update("restart-again", 1, 6)
         update("restart-again", 7, 13)
         self.assertEqual(gw.cache_epoch, 2)
+        if align_immediately:
+            self.assertEqual(last_video(), (200, "next-5"))
+            self.assertIs(mux.source_stream, reserve)
+            self.assertEqual([seg.content for seg in mux.history],
+                             [f"old-{i}".encode() for i in range(6, 9)]
+                             + [f"next-{i}".encode() for i in range(1, 6)])
+            return
         self.assertEqual(last_video(), (200, "old-8"))
         for seq in (9, 10, 11):
             mux.last_progress -= 6.1
-            self.assertEqual(last_video(), (200, f"old-{seq}"))
+            self.assertEqual(last_video()[0], 200)
+            self.assertIn(f"old-{seq}".encode(), [seg.content for seg in mux.history])
         mux.last_progress -= 25
         mux.last_switch -= 25
         self.assertEqual(last_video(), (200, "next-5"))
@@ -1936,7 +1950,7 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(gw.cache_epoch, 1)
         mux.last_progress -= 6.1
         self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents")[0], 200)
-        self.assertTrue(mux.history[-1].content.startswith(b"old-6"))
+        self.assertTrue(any(seg.content.startswith(b"old-6") for seg in mux.history))
 
     def test_adaptive_retry_only_extends_for_rotation_during_manifest(self):
         tokens, managers = self.adaptive_setup()

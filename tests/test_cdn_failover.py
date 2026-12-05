@@ -251,6 +251,22 @@ class MultiCdnTests(unittest.TestCase):
         self.assertEqual([seg.content for seg in mux.history],
                          [b"h6", b"h7", b"h8", b"h9", b"h10", b"h11", b"n1", b"n2"])
 
+    def test_adaptive_handoff_uses_current_anchor_before_draining_past_it(self):
+        mux = FailoverMux()
+        home, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(home, [(14, b"h14"), (15, b"h15"), (16, b"h16")])
+        mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+        home.gateway.previous_rows = {0: [(17, 6, b"h17"), (18, 6, b"h18"), (19, 6, b"h19")]}
+        home.gateway.cache_epoch = 1
+        self.adaptive_window(home, [(1, b"x"), (2, b"y"), (3, b"z")])
+        # Only the TV's current anchor appears in the independent CDN.
+        self.adaptive_window(backup, [(50, b"h16"), (51, b"n17"), (52, b"n18")])
+        self.quality(backup, buffer=0)
+        mux.playlist("tv", [(1, home), (2, backup)], now=106, align_switch=True)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([seg.content for seg in mux.history], [b"h14", b"h15", b"h16", b"n17", b"n18"])
+        self.assertEqual(mux.switch_events[-1]["reason"], "SOURCE_RESTARTED")
+
     def test_quality_start_uses_ready_backup_without_waiting_for_home(self):
         mux = FailoverMux()
         a, b = FakeStream("home"), FakeStream("backup")
