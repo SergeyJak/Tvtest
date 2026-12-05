@@ -1666,7 +1666,7 @@ class ThreeCabinetTests(unittest.TestCase):
             gw.latest = 120
             self.assertEqual(gw.published(commit=False)[0][0], 113)
             missing = gw.cache.pop(107)
-            self.assertEqual(mux._aligned_switch_window(gw, gw.published(commit=False)), [])
+            self.assertEqual(mux._aligned_switch_window(gw, gw.published(commit=False)), [(101, 6)])
             gw.cache[107] = missing
             for seq in range(108, 121):
                 gw.cache.move_to_end(seq)
@@ -1856,6 +1856,48 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(self.fetch_manifest(tokens[1], cid, "parents"), (200, original))
         self.assertEqual(mux.next_sequence, before)
         self.assertEqual(self.fetch_tv_url(self.base + prior_edge), (200, "old-5"))
+
+    def test_adaptive_restart_drains_buffer_before_aligned_reserve_over_http(self):
+        tokens, managers = self.adaptive_setup(multi=True)
+        cid = managers[1].order[0]
+        mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
+        home, reserve = (dict(candidates)[slot] for slot in (1, 2))
+        gw = home.gateway
+        gw.delay, gw.startup_reserve = 18, 0
+
+        def update(stream, start, end):
+            manifest = (f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{start}\n"
+                        + "".join(f"#EXTINF:6,\n{stream}-{i}.ts\n" for i in range(start, end + 1)))
+            with patch.object(gw, "_upstream", side_effect=lambda operation, url, *_: (
+                    (manifest, "https://provider.invalid/live/index.m3u8")
+                    if operation.__name__ == "media_manifest"
+                    else (url.rsplit("/", 1)[-1].removesuffix(".ts").encode(), 0.02))):
+                gw.cycle()
+
+        def last_video():
+            status, manifest = self.fetch_manifest(tokens[1], cid, "parents")
+            self.assertEqual(status, 200)
+            path = next(row for row in reversed(manifest.splitlines()) if row.startswith("/"))
+            return self.fetch_tv_url(self.base + path)
+
+        update("old", 0, 11)
+        self.assertEqual(last_video(), (200, "old-8"))
+        self.fill_cache(reserve, "next")
+        with reserve.gateway.lock:
+            reserve.gateway.cache[0] = (6, b"old-11")
+        update("restart", 1, 6)
+        update("restart", 7, 12)
+        self.assertEqual(gw.cache_epoch, 1)
+        self.assertEqual(last_video(), (200, "old-8"))
+        for seq in (9, 10, 11):
+            mux.last_progress -= 6.1
+            self.assertEqual(last_video(), (200, f"old-{seq}"))
+        mux.last_progress -= 25
+        mux.last_switch -= 25
+        self.assertEqual(last_video(), (200, "next-5"))
+        self.assertEqual([seg.content for seg in mux.history],
+                         [f"old-{i}".encode() for i in range(6, 12)]
+                         + [f"next-{i}".encode() for i in range(1, 6)])
 
     def test_adaptive_retry_only_extends_for_rotation_during_manifest(self):
         tokens, managers = self.adaptive_setup()

@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import unittest
+from unittest.mock import patch
 
 from iptv_gateway import Gateway
 
@@ -32,7 +33,7 @@ class GatewayEpochTests(unittest.TestCase):
         self.gateway = Gateway(f"http://127.0.0.1:{self.origin.server_port}/live.m3u8",
                                delay=0, verify_sequence_restarts=True)
 
-    def serve(self, first, last, name, *, uri_prefix=None, query="", bytes_prefix=None):
+    def serve(self, first, last, name, *, uri_prefix=None, query="", bytes_prefix=None, override=None):
         def url(seq):
             return f"/{uri_prefix or name}/{seq}.ts{query}"
 
@@ -43,6 +44,8 @@ class GatewayEpochTests(unittest.TestCase):
         )
         self.segments.update({url(seq): f"{payload_name}-{seq}".encode()
                               for seq in range(first, last + 1)})
+        for seq, payload in (override or {}).items():
+            self.segments[url(seq)] = payload
         self.gateway.cycle()
 
     def test_changed_overlap_never_appends_to_the_old_epoch_after_small_rollback(self):
@@ -102,12 +105,39 @@ class GatewayEpochTests(unittest.TestCase):
         self.assertEqual(self.gateway.segment(5), b"new-5")
         self.assertEqual(self.gateway.segment(6), b"new-6")
 
-    def test_missing_overlap_after_rollback_does_not_append_unknown_video(self):
+    def test_disjoint_advancing_window_warms_as_separate_epoch_for_alignment(self):
         self.serve(0, 5, "old")
+        self.gateway.published()
         self.serve(1, 3, "different")
-        self.serve(6, 8, "different")
         self.assertEqual((self.gateway.latest, self.gateway.cache_epoch), (5, 0))
-        self.assertIsNone(self.gateway.segment(6))
+        self.serve(6, 13, "different", override={6: b"old-5"})
+        self.assertEqual((self.gateway.latest, self.gateway.cache_epoch), (13, 1))
+        self.assertIsNone(self.gateway.segment(5))
+        self.assertEqual(self.gateway.segment(6), b"old-5")
+        self.assertEqual(self.gateway.segment(7), b"different-7")
+        self.assertEqual(self.gateway.previous_epoch_segments(0, 3),
+                         [(4, 6.0, b"old-4"), (5, 6.0, b"old-5")])
+
+    def test_reset_retains_previous_window_even_before_gateway_published_cursor(self):
+        self.serve(0, 5, "old")
+        self.assertEqual(self.gateway.published()[-1][0], 5)
+        self.serve(1, 3, "new")
+        self.serve(3, 6, "new")
+        self.assertEqual(self.gateway.previous_epoch_segments(0, 2),
+                         [(3, 6.0, b"old-3"), (4, 6.0, b"old-4"), (5, 6.0, b"old-5")])
+        self.assertEqual(self.gateway.segment(4), b"new-4")
+        self.assertEqual(self.gateway.previous_epoch_segments(1, 2), [])
+        with patch("iptv_gateway.time.monotonic", return_value=self.gateway._previous_epoch[1] + 1):
+            self.assertEqual(self.gateway.previous_epoch_segments(0, 2), [])
+        self.assertIsNone(self.gateway._previous_epoch)
+
+    def test_retention_caps_bytes_to_a_contiguous_recent_suffix(self):
+        self.serve(0, 5, "old")
+        self.serve(1, 3, "new")
+        with patch("iptv_gateway.PREVIOUS_EPOCH_MAX_BYTES", 10):
+            self.serve(3, 6, "new")
+        self.assertEqual(self.gateway.previous_epoch_segments(0, 0),
+                         [(4, 6.0, b"old-4"), (5, 6.0, b"old-5")])
 
     def test_legacy_gateway_does_not_probe_small_rollback(self):
         self.gateway.verify_sequence_restarts = False

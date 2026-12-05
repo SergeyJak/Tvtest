@@ -26,6 +26,8 @@ from typing import Callable
 
 from iptv_healthcheck import UA, entries_from_m3u
 
+PREVIOUS_EPOCH_MAX_BYTES = 32 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class Segment:
@@ -162,6 +164,7 @@ class Gateway:
         self.verify_sequence_restarts = verify_sequence_restarts
         self._segment_refs: dict[int, tuple[bytes, bytes]] = {}
         self._small_rollback_edge: int | None = None
+        self._previous_epoch: tuple[int, float, OrderedDict[int, tuple[float, bytes]]] | None = None
         self.cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
         self.total_bytes = 0
         self.latest = None
@@ -320,9 +323,37 @@ class Gateway:
         path = urllib.parse.urlsplit(url).path
         return hashlib.sha256(path.encode()).digest(), hashlib.sha256(url.encode()).digest()
 
+    def _expire_previous_epoch(self, now: float) -> None:
+        if self._previous_epoch is not None and now >= self._previous_epoch[1]:
+            self._previous_epoch = None
+
+    def previous_epoch_segments(self, epoch: int, after: int) -> list[tuple[int, float, bytes]]:
+        """Return the bounded previous epoch without exposing its cache mapping."""
+        with self.lock:
+            self._expire_previous_epoch(time.monotonic())
+            previous = self._previous_epoch
+            if previous is None or previous[0] != epoch:
+                return []
+            return [(seq, duration, payload) for seq, (duration, payload) in previous[2].items()
+                    if seq > after]
+
     def _reset_cache_epoch(self) -> None:
+        # Keep a bounded suffix of the old cache for the adaptive mux.
+        # Its cursor can lag Gateway.last_published_seq, so do not trim there.
+        if self.verify_sequence_restarts and self.cache:
+            retention = max(self.delay + 150, 180)
+            remaining = min(self.max_bytes, PREVIOUS_EPOCH_MAX_BYTES)
+            retained = []
+            for seq in reversed(self.cache):
+                row = self.cache[seq]
+                remaining -= len(row[1])
+                if remaining < 0:
+                    break
+                retained.append((seq, row))
+            self._previous_epoch = ((self.cache_epoch, time.monotonic() + retention,
+                                     OrderedDict(reversed(retained))) if retained else None)
         self.cache_epoch += 1
-        self.cache.clear()
+        self.cache = OrderedDict()
         self._segment_refs.clear()
         self._small_rollback_edge = None
         self.recent_segment_ratios.clear()
@@ -366,8 +397,11 @@ class Gateway:
                 if changed or (prior_lower is not None and not probes):
                     probes.append((segment, cached[1], new))
             if not probes:
-                # A manifest arriving after a rollback without any common
-                # cached identity does not yet establish continuity.
+                if prior_lower is not None and listed[0].sequence > latest:
+                    # An advancing, disjoint window might contain the TV's
+                    # exact anchor under new sequence numbers. Warm it in a
+                    # separate epoch so the mux must prove any splice.
+                    return True, True, {}
                 return edge >= latest and prior_lower is None, False, {}
 
         samples = {}
@@ -395,6 +429,9 @@ class Gateway:
         return accepted, False, {}
 
     def cycle(self):
+        if self._previous_epoch is not None:
+            with self.lock:
+                self._expire_previous_epoch(time.monotonic())
         # 404/502 bursts used to poll a broken provider manifest every 2 sec.
         # Bound retries while still checking regularly for a recovered feed.
         if time.monotonic() < self.manifest_backoff_until:

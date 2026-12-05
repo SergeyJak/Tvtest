@@ -226,11 +226,9 @@ class FailoverMux:
         """Advance one cached segment when the HLS window has moved past the cursor."""
         if not window or window[0][0] <= previous + 1:
             return []
-        distance = window[0][0] - previous - 1
-        if distance > len(gateway.cache) or any(
-                seq not in gateway.cache for seq in range(previous + 1, window[0][0])):
-            return []
-        return [(previous + 1, gateway.cache[previous + 1][0])]
+        next_segment = gateway.cache.get(previous + 1)
+        # A hole farther ahead must not hide this verified next fragment.
+        return [(previous + 1, next_segment[0])] if next_segment else []
 
     def _aligned_switch_window(self, gateway, window):
         """Use byte-identical cached video as a verified cross-CDN boundary.
@@ -262,14 +260,33 @@ class FailoverMux:
 
     def _new_video_prefix(self, gateway, window):
         """Publish only consecutive new video, including while old bytes are retained."""
-        seen = {entry.content for entry in self.history}
-        seen.update(entry.content for _, entry in self.retired.values())
+        seen = self._seen_video()
         for index, (seq, _) in enumerate(window):
             cached = gateway.cache.get(seq)
             if cached is None or not cached[1] or cached[1] in seen:
                 return window[:index]
             seen.add(cached[1])
         return window
+
+    def _seen_video(self):
+        seen = {entry.content for entry in self.history}
+        seen.update(entry.content for _, entry in self.retired.values())
+        return seen
+
+    def _drain_previous_epoch(self, slot, stream, epoch, last, now):
+        """Emit the next still-cached old segment, without moving into the new epoch."""
+        rows = stream.gateway.previous_epoch_segments(epoch, last)
+        if not rows:
+            return None
+        seq, duration, payload = rows[0]
+        if seq != last + 1 or not payload or payload in self._seen_video():
+            return None
+        if now - self.last_progress < self.history[-1].duration:
+            return False
+        self._append(duration, payload, slot, discontinuity=False, now=now)
+        self.published_cursors[stream] = (epoch, seq)
+        self.last_progress = now
+        return True
 
     def has_aligned_reserve(self, stream) -> bool:
         """Check whether a standby can continue now, without publishing to the TV."""
@@ -292,6 +309,10 @@ class FailoverMux:
             previous_epoch, last = self.published_cursors.get(stream, (epoch, None))
             reset = epoch != previous_epoch
             if reset:
+                if align_switch and not switching and self.history and last is not None:
+                    drained = self._drain_previous_epoch(slot, stream, previous_epoch, last, now)
+                    if drained is not None:
+                        return drained
                 last = None
             aligned = None
             # A replacement worker or a cache epoch reset has no comparable
