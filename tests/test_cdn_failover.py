@@ -52,6 +52,72 @@ class MultiCdnTests(unittest.TestCase):
             "target_duration_seconds": 6, "errors": errors,
         }).encode()
 
+    @staticmethod
+    def adaptive_window(stream, rows, visible=None):
+        gateway = stream.gateway
+        gateway.cache = {seq: (6.0, payload) for seq, payload in rows}
+        gateway.payload = {seq: payload for seq, payload in rows}
+        gateway.segments = [(seq, 6.0) for seq, _ in rows
+                            if visible is None or seq in visible]
+
+    def test_adaptive_same_source_gap_waits_then_bridges_without_skipping(self):
+        mux = FailoverMux()
+        source = FakeStream("home")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        candidates = [(1, source)]
+        mux.playlist("tv", candidates, now=100, align_switch=True)
+        before = mux.next_sequence
+        # Current live window starts two segments after our published cursor.
+        rows = [(104, b"e"), (105, b"f"), (106, b"g")]
+        self.adaptive_window(source, rows)
+        mux.playlist("tv", candidates, now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_SOURCE_GAP")
+        self.adaptive_window(source, [(103, b"d")] + rows, visible={104, 105, 106})
+        mux.playlist("tv", candidates, now=136, align_switch=True)
+        self.assertEqual(mux.segment_record(before).content, b"d")
+        mux.playlist("tv", candidates, now=142, align_switch=True)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [b"d", b"e", b"f", b"g"])
+        self.assertFalse(any(x.discontinuity for x in mux.history if x.number >= before))
+
+    def test_adaptive_epoch_reset_waits_for_verified_anchor(self):
+        mux = FailoverMux()
+        source = FakeStream("home")
+        candidates = [(1, source)]
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", candidates, now=100, align_switch=True)
+        before = mux.next_sequence
+        source.gateway.cache_epoch += 1
+        self.adaptive_window(source, [(1, b"x"), (2, b"y"), (3, b"z")])
+        mux.playlist("tv", candidates, now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+        self.adaptive_window(source, [(4, b"c"), (5, b"d"), (6, b"e"), (7, b"f")])
+        mux.playlist("tv", candidates, now=136, align_switch=True)
+        appended = [x for x in mux.history if x.number >= before]
+        self.assertEqual([x.content for x in appended], [b"d", b"e", b"f"])
+        self.assertTrue(appended[0].discontinuity)
+        self.assertEqual(mux.switches, 0)
+
+    def test_adaptive_outage_resumes_only_when_backup_has_anchor(self):
+        mux = FailoverMux()
+        a, b = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(a, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, a)], now=100, align_switch=True)
+        before = mux.next_sequence
+        self.adaptive_window(b, [(200, b"x"), (201, b"y"), (202, b"z")])
+        mux.playlist("tv", [(2, b)], now=130, align_switch=True)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertEqual(mux.switches, 0)
+        self.assertEqual(mux.backup_blocker, "UNVERIFIED_CDN_BOUNDARY")
+        self.adaptive_window(b, [(210, b"c"), (211, b"d"), (212, b"e"), (213, b"f")])
+        mux.playlist("tv", [(2, b)], now=136, align_switch=True)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [b"d", b"e", b"f"])
+        self.assertEqual(mux.source_slot, 2)
+        self.assertEqual(mux.switches, 1)
+
     def test_quality_start_uses_ready_backup_without_waiting_for_home(self):
         mux = FailoverMux()
         a, b = FakeStream("home"), FakeStream("backup")
