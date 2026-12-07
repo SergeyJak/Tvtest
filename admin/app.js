@@ -46,6 +46,7 @@
     if (name === "incidents") loadIncidents();
   }
   function showLogin() {
+    closePreview();
     state.overview = null;
     stabilityRequest++;
     resetStability();
@@ -176,6 +177,79 @@
     return !!report && !!state.overview?.gateway_online &&
       (report.tuned ?? (report.seconds_since_last_probe == null || report.seconds_since_last_probe < 35));
   }
+  let previewHls = null, previewActive = null, previewSerial = 0;
+  let previewPoll = null, previewAbort = null;
+  function closePreview() {
+    previewSerial++;
+    previewActive = null;
+    clearInterval(previewPoll); previewPoll = null;
+    if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+    if (previewHls) { previewHls.destroy(); previewHls = null; }
+    const video = $("preview-video"), dialog = $("stream-preview");
+    if (video) { video.pause(); video.removeAttribute("src"); video.load(); }
+    if (dialog?.open) dialog.close();
+  }
+  function previewFailed(message) {
+    closePreview();
+    window.alert(message);
+  }
+  function openPreview(id, name) {
+    if (!/^[0-9a-f]{24}$/.test(id)) return;
+    closePreview();
+    const dialog = $("stream-preview"), video = $("preview-video");
+    if (!dialog || typeof dialog.showModal !== "function") return window.alert("Браузер не поддерживает окно просмотра.");
+    const serial = previewSerial;
+    const url = "/admin/api/preview/" + id + "/index.m3u8";
+    previewActive = id;
+    text("preview-title", name);
+    text("preview-status", "Подключение к опубликованному буферу…");
+    dialog.showModal();
+    video.muted = true;
+    const play = () => { if (serial === previewSerial) video.play().catch(() => {}); };
+    if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = url;
+      play();
+    } else if (window.Hls && window.Hls.isSupported()) {
+      const hls = previewHls = new window.Hls({enableWorker:false, lowLatencyMode:false,
+        maxBufferLength:18, maxMaxBufferLength:24, backBufferLength:12, liveSyncDurationCount:3});
+      hls.on(window.Hls.Events.MANIFEST_PARSED, play);
+      hls.on(window.Hls.Events.ERROR, (_event, data) => {
+        if (serial !== previewSerial) return;
+        if (data.fatal) previewFailed("Поток недоступен или формат видео не поддерживается браузером.");
+      });
+      hls.loadSource(url);
+      hls.attachMedia(video);
+    } else {
+      previewFailed("Этот браузер не поддерживает HLS-видео.");
+      return;
+    }
+    // A separate read-only probe stops the preview on retune or expired
+    // admin session, even if the media player has buffered old video.
+    let checking = false;
+    previewPoll = setInterval(async () => {
+      if (checking || serial !== previewSerial) return;
+      checking = true;
+      const controller = previewAbort = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      try {
+        const response = await fetch(url, {method:"HEAD", credentials:"same-origin", cache:"no-store", signal:controller.signal});
+        if (serial !== previewSerial) return;
+        if (response.status === 401) { showLogin(); return; }
+        if (response.status === 404) previewFailed("Клиент завершил просмотр или переключил канал.");
+      } catch (_error) {} finally {
+        clearTimeout(timer);
+        if (previewAbort === controller) previewAbort = null;
+        checking = false;
+      }
+    }, 5000);
+  }
+  $("preview-close")?.addEventListener("click", closePreview);
+  $("stream-preview")?.addEventListener("cancel", event => { event.preventDefault(); closePreview(); });
+  $("stream-preview")?.addEventListener("close", () => { if (previewActive && !$("stream-preview").open) closePreview(); });
+  $("preview-video")?.addEventListener("playing", () => text("preview-status", "Воспроизведение опубликованного потока"));
+  $("preview-video")?.addEventListener("waiting", () => text("preview-status", "Ожидание видеосегментов…"));
+  $("preview-video")?.addEventListener("error", () => { if (previewActive) previewFailed("Не удалось воспроизвести поток в браузере."); });
+  window.addEventListener("pagehide", closePreview);
   function renderMultiCdn(data) {
     const card = $("cdn-pilot-panel");
     const sessions = (data.multi_cdn || []).filter(isLiveCdn)
@@ -232,13 +306,22 @@
       if (device && !device.identified)
         row.append(element("span", "cdn-source-note", "Устройство определено приблизительно"));
       tile.append(row);
+      const actions = element("div", "viewer-actions");
+      if (session.preview_id) {
+        const preview = element("button", "viewer-rename viewer-preview", "▶ Смотреть");
+        preview.type = "button";
+        preview.dataset.preview = session.preview_id;
+        preview.dataset.name = (device?.name || fallback) + " · " + session.channel;
+        actions.append(preview);
+      }
       if (device?.id) {
         const rename = element("button", "viewer-rename", "Переименовать");
         rename.type = "button";
         rename.dataset.viewer = device.id;
         rename.dataset.name = device.name || fallback;
-        tile.append(rename);
+        actions.append(rename);
       }
+      tile.append(actions);
       target.append(tile);
     });
   }
@@ -1280,6 +1363,8 @@
     }
   });
   $("cdn-sources").addEventListener("click", async event => {
+    const preview = event.target.closest("button[data-preview]");
+    if (preview) { openPreview(preview.dataset.preview, preview.dataset.name); return; }
     const rename = event.target.closest("button[data-viewer]");
     if (rename) {
       const name = window.prompt("Имя телевизора (до 50 символов; пустое имя сбрасывает название)", rename.dataset.name);
