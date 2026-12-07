@@ -167,6 +167,7 @@ class Gateway:
         self._previous_epoch: tuple[int, float, OrderedDict[int, tuple[float, bytes]]] | None = None
         self._previous_bytes = 0
         self._adaptive_cursor: tuple[int, int] | None = None
+        self._reserve_anchor: tuple[int, int, float] | None = None
         self.cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
         self.total_bytes = 0
         self.latest = None
@@ -350,6 +351,16 @@ class Gateway:
             if not rows:
                 self._discard_previous_epoch()
 
+    def note_reserve_anchor(self, duration: float, payload: bytes) -> None:
+        """Keep a verified standby boundary within the existing byte budget."""
+        with self.lock:
+            if not self.verify_sequence_restarts:
+                return
+            matches = [seq for seq, (seconds, data) in self.cache.items()
+                       if abs(seconds - duration) <= 0.05 and data == payload]
+            self._reserve_anchor = ((self.cache_epoch, matches[0], time.monotonic() + 60)
+                                    if len(matches) == 1 else None)
+
     def previous_epoch_segments(self, epoch: int, after: int) -> list[tuple[int, float, bytes]]:
         """Return the bounded previous epoch without exposing its cache mapping."""
         with self.lock:
@@ -391,6 +402,7 @@ class Gateway:
     def _reset_cache_epoch(self) -> None:
         self._retain_published_epoch(time.monotonic())
         self.cache_epoch += 1
+        self._reserve_anchor = None
         self.cache = OrderedDict()
         self._segment_refs.clear()
         self._small_rollback_edge = None
@@ -576,8 +588,18 @@ class Gateway:
     def _evict(self):
         duration = sum(item[0] for item in self.cache.values())
         limit_seconds = max(self.delay + 150, 180)
+        anchor = self._reserve_anchor
+        if anchor is not None and (anchor[0] != self.cache_epoch or anchor[2] <= time.monotonic()
+                                   or anchor[1] not in self.cache):
+            self._reserve_anchor = anchor = None
         while self.cache and (duration > limit_seconds
                               or self.total_bytes + self._previous_bytes > self.max_bytes):
+            # Extend the time window only when eviction would remove the
+            # exact standby anchor. The original hard byte cap always wins.
+            if (anchor is not None and next(iter(self.cache)) >= anchor[1]
+                    and duration <= limit_seconds + 180
+                    and self.total_bytes + self._previous_bytes <= self.max_bytes):
+                break
             if (self._previous_epoch is not None and duration <= limit_seconds
                     and self.total_bytes <= self.max_bytes and len(self.cache) <= 4):
                 # If an HD candidate exceeds its reserved share, keep enough
@@ -589,6 +611,8 @@ class Gateway:
                     self._discard_previous_epoch()
                 continue
             seq, (seconds, data) = self.cache.popitem(last=False)
+            if anchor is not None and seq == anchor[1]:
+                self._reserve_anchor = anchor = None
             self._segment_refs.pop(seq, None)
             duration -= seconds
             self.total_bytes -= len(data)
