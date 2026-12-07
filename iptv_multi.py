@@ -622,6 +622,19 @@ def make_multi_handler(manager: MultiGateway, token: str,
             self._head = head
             url = urllib.parse.urlsplit(self.path)
             path = url.path
+            preview = re.fullmatch(r"/_admin-preview/([0-9a-f]{24})/(?:index\.m3u8|segment/([0-9]{1,20})\.ts)", path)
+            if preview:
+                credential = self.headers.get("Authorization", "")
+                if (profile_registry is None or self.client_address[0] not in ("127.0.0.1", "::1")
+                        or not credential.isascii()
+                        or not hmac.compare_digest(credential, "Bearer " + profile_registry.store.monitor_token)):
+                    return self.respond(404, b"Not found", "text/plain", head)
+                sequence = int(preview[2]) if preview[2] is not None else None
+                body = profile_registry.monitor_preview(preview[1], sequence)
+                if body is None:
+                    return self.respond(404, b"Preview unavailable", "text/plain", head)
+                mime = "video/mp2t" if sequence is not None else "application/vnd.apple.mpegurl"
+                return self.respond(200, body, mime, head)
             requested_token = path.split("/", 2)[1] if path.startswith("/") else ""
             if profile_registry is None:
                 resolved = (manager, token, configured_epg_file) if requested_token == token else None
