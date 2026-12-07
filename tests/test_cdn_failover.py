@@ -106,6 +106,44 @@ class MultiCdnTests(unittest.TestCase):
             self.assertEqual([x.content for x in resumed], [bytes([8]), bytes([9])])
             self.assertEqual([x.discontinuity for x in resumed], [True, False])
 
+    def test_adaptive_epoch_reset_uses_cached_standby_before_draining(self):
+        mux = FailoverMux()
+        home = self.real_adaptive_gateway([(i, str(i).encode()) for i in range(12)], 18)
+        standby = self.real_adaptive_gateway([(i, b"8" if i == 214 else f"backup-{i}".encode())
+                                              for i in range(200, 220)], 90)
+        with patch("iptv_gateway.time.monotonic", return_value=100):
+            mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+            self.assertEqual(mux.history[-1].content, b"8")
+            before = mux.next_sequence
+            home.gateway._reset_cache_epoch()
+            self.assertTrue(home.gateway.previous_epoch_segments(0, 8))
+            self.assertEqual(standby.gateway.published(False)[-1][0], 204)
+        with patch("iptv_gateway.time.monotonic", return_value=107):
+            mux.playlist("tv", [(1, home), (2, standby)], now=107, align_switch=True)
+        self.assertIs(mux.source_stream, standby)
+        self.assertEqual([x.content for x in mux.history if x.number >= before], [b"backup-215"])
+        self.assertTrue(mux.history[-1].discontinuity)
+
+    def test_adaptive_stable_selected_new_epoch_uses_cached_next(self):
+        mux = FailoverMux()
+        home = self.real_adaptive_gateway([(i, str(i).encode()) for i in range(12)], 18)
+        with patch("iptv_gateway.time.monotonic", return_value=100):
+            mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+            before = mux.next_sequence
+            self.assertEqual(mux.history[-1].content, b"8")
+            g = home.gateway
+            g._reset_cache_epoch()
+            g.delay = 90
+            for i in range(200, 220):
+                g.cache[i] = (6., b"8" if i == 214 else f"restart-{i}".encode())
+            g.latest = 219
+            self.assertEqual(g.published(False)[-1][0], 204)
+            mux.playlist("tv", [(1, home)], now=101, align_switch=True)
+        self.assertIs(mux.source_stream, home)
+        self.assertEqual([x.content for x in mux.history if x.number >= before], [b"restart-215"])
+        self.assertEqual(g.last_published_seq, 215)
+        self.assertTrue(mux.history[-1].discontinuity)
+
     def test_adaptive_handoff_rejects_repeated_cached_next(self):
         mux = FailoverMux()
         source = FakeStream("home")

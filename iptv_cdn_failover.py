@@ -431,7 +431,7 @@ class FailoverMux:
         # downloader reports healthy. Do not wait for the drain timer.
         for reserve in self._alternates(sources, usage, recovering_continuously=True):
             if self._publish_from(reserve, sources[reserve], now, reason="SOURCE_RESTARTED",
-                                  align_switch=True):
+                                  align_switch=True, allow_cached_next=True):
                 self.backup_blocker = None
                 return True, True
         with gateway.lock:
@@ -469,7 +469,11 @@ class FailoverMux:
             # from its contiguous cache. Do not switch merely on stale download
             # age while that cache is still feeding the television.
             self.backup_blocker = None
-            advanced = current is not None and self._publish_from(selected, current, now, align_switch=align_switch)
+            # For the selected worker the exact-cache path only applies
+            # after an epoch reset; healthy steady playback stays paced.
+            advanced = current is not None and self._publish_from(
+                selected, current, now, align_switch=align_switch,
+                allow_cached_next=align_switch and self.source_health[selected]["stable"])
             epoch_switched = False
             if current is not None and align_switch and not advanced:
                 epoch_switched, advanced = self._recover_epoch(selected, current, sources, usage, now)
