@@ -149,6 +149,7 @@ class AdminState:
         self.lock = threading.Lock()
         self.started = time.time()
         self.resource_sampler = ResourceSampler()
+        self.preview_slots = threading.BoundedSemaphore(2)
         self._catalogue_key = None
         self._channels: list[dict] = []
 
@@ -183,6 +184,22 @@ class AdminState:
             "epg": f"{base}/{token}/epg.xml.gz",
             "automatic_epg": True,
         }
+
+    def preview(self, suffix):
+        # The route validates the complete suffix before calling this method.
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.gateway_port}/_admin-preview/{suffix}")
+        request.add_unredirected_header("Authorization", "Bearer " + self.profiles.monitor_token)
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                body = response.read(32 * 1024 * 1024 + 1)
+                if len(body) > 32 * 1024 * 1024:
+                    return 503, b"Preview segment too large"
+                return 200, body
+        except urllib.error.HTTPError as error:
+            return (404 if error.code == 404 else 503), b"Preview unavailable"
+        except (OSError, ValueError):
+            return 503, b"Preview unavailable"
 
     def gateway_status(self) -> dict | None:
         """Aggregate live status across configured cabins on the same gateway.
@@ -596,7 +613,7 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'self'; style-src 'self'; "
-                             "connect-src 'self'; img-src 'self' data:; "
+                             "connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
                              "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
             for key, value in (headers or {}).items():
                 self.send_header(key, value)
@@ -622,20 +639,21 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
             if path == "/admin":
                 return self.respond(308, b"", "text/plain", head=head,
                                     headers={"Location": "/admin/"})
-            if path not in ("/admin/", "/admin/app.js", "/admin/style.css",
+            preview = re.fullmatch(r"/admin/api/preview/([0-9a-f]{24}/(?:index\.m3u8|segment/[0-9]{1,20}\.ts))", path)
+            if path not in ("/admin/", "/admin/app.js", "/admin/style.css", "/admin/hls.light.min.js",
                             "/admin/api/session", "/admin/api/login",
                             "/admin/api/logout", "/admin/api/overview",
                             "/admin/api/channels", "/admin/api/tv-links", "/admin/api/history",
                             "/admin/api/stability", "/admin/api/stability/reset", "/admin/api/incidents", "/admin/api/incidents/export",
                             "/admin/api/incidents/clear", "/admin/api/profiles", "/admin/api/viewer-label") and not re.fullmatch(
-                                r"/admin/api/profiles/[12345]", path):
+                                r"/admin/api/profiles/[12345]", path) and not preview:
                 return self.respond(404, b"Not found", "text/plain", head=head)
-            if path in ("/admin/", "/admin/app.js", "/admin/style.css"):
+            if path in ("/admin/", "/admin/app.js", "/admin/style.css", "/admin/hls.light.min.js"):
                 if self.command not in ("GET", "HEAD"):
                     return self.respond(405, b"", head=head)
                 name = {
                     "/admin/": "index.html", "/admin/app.js": "app.js",
-                    "/admin/style.css": "style.css"
+                    "/admin/style.css": "style.css", "/admin/hls.light.min.js": "hls.light.min.js"
                 }
                 file = ASSETS / name[path]
                 try:
@@ -734,6 +752,16 @@ def make_admin_handler(state: AdminState, *, secure_cookies: bool = True):
                                     headers={"Set-Cookie": self.cookie_header("", clear=True)})
             if self.command not in ("GET", "HEAD"):
                 return self.respond(405, b"", head=head)
+            if preview:
+                if not state.preview_slots.acquire(blocking=False):
+                    return self.respond(503, b"Preview busy", "text/plain", head=head)
+                try:
+                    code, body = state.preview(preview[1])
+                    mime = ("video/mp2t" if path.endswith(".ts") else
+                            "application/vnd.apple.mpegurl") if code == 200 else "text/plain"
+                    return self.respond(code, body, mime, head=head)
+                finally:
+                    state.preview_slots.release()
             if path == "/admin/api/session":
                 return self.respond(200, b'{"ok":true}', head=head)
             if path in ("/admin/api/history", "/admin/api/stability", "/admin/api/incidents",
