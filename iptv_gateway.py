@@ -351,6 +351,17 @@ class Gateway:
             if not rows:
                 self._discard_previous_epoch()
 
+    def commit_verified_adaptive_next(self, epoch: int, seq: int) -> bool:
+        """Pace a handoff from the boundary already proved by the adaptive mux."""
+        with self.lock:
+            if (not self.verify_sequence_restarts or self.cache_epoch != epoch
+                    or seq not in self.cache
+                    or (self.last_published_seq is not None and seq <= self.last_published_seq)):
+                return False
+            self.last_published_seq = seq
+            self._last_published_at = time.monotonic()
+            return True
+
     def note_reserve_anchor(self, duration: float, payload: bytes) -> None:
         """Keep a verified standby boundary within the existing byte budget."""
         with self.lock:

@@ -66,6 +66,74 @@ class MultiCdnTests(unittest.TestCase):
         gateway.segments = [(seq, 6.0) for seq, _ in rows
                             if visible is None or seq in visible]
 
+    def real_adaptive_gateway(self, rows, delay):
+        stream = FakeStream("test")
+        stream.gateway = Gateway('http://upstream.test', delay=delay, startup_reserve=0,
+                                 verify_sequence_restarts=True)
+        for seq, payload in rows:
+            stream.gateway.cache[seq] = (6., payload)
+        stream.gateway.latest = rows[-1][0]
+        self.quality(stream)
+        return stream
+
+    def test_adaptive_handoff_uses_cached_next_before_delayed_standby_edge(self):
+        mux = FailoverMux()
+        source = FakeStream("home")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, bytes([7]))])
+        standby = self.real_adaptive_gateway([(seq, bytes([seq - 198]))
+                                              for seq in range(198, 218)], 90)
+        with patch("iptv_gateway.time.monotonic", return_value=100):
+            mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+            before = mux.next_sequence
+            standby.gateway.note_reserve_anchor(6., bytes([7]))
+            self.assertEqual(standby.gateway.published(False)[-1][0], 202)
+            # Rotation must recognize this as an aligned reserve even though
+            # its delayed playlist has not reached the boundary at 205.
+            self.assertTrue(mux.has_aligned_reserve(standby))
+            self.assertIsNone(standby.gateway.last_published_seq)
+            mux.playlist("tv", [(1, source), (2, standby)], now=103, align_switch=True)
+            self.assertIs(mux.source_stream, source)  # No elective fast-forward.
+            self.adaptive_window(source, [(104, b"e"), (105, b"f"), (106, b"g")])
+            mux.playlist("tv", [(1, source), (2, standby)], now=104, align_switch=True)
+            self.assertIs(mux.source_stream, standby)
+            self.assertEqual(standby.gateway.last_published_seq, 206)
+            self.assertEqual([x.content for x in mux.history if x.number >= before], [bytes([8])])
+            mux.playlist("tv", [(1, source), (2, standby)], now=105, align_switch=True)
+            self.assertEqual(mux.next_sequence, before + 1)
+        with patch("iptv_gateway.time.monotonic", return_value=106):
+            mux.playlist("tv", [(1, source), (2, standby)], now=110, align_switch=True)
+            resumed = [x for x in mux.history if x.number >= before]
+            self.assertEqual([x.content for x in resumed], [bytes([8]), bytes([9])])
+            self.assertEqual([x.discontinuity for x in resumed], [True, False])
+
+    def test_adaptive_handoff_rejects_repeated_cached_next(self):
+        mux = FailoverMux()
+        source = FakeStream("home")
+        self.adaptive_window(source, [(100, bytes([6])), (101, b"b"), (102, bytes([7]))])
+        standby = self.real_adaptive_gateway([(seq, bytes([6]) if seq == 206 else bytes([seq - 198]))
+                                              for seq in range(198, 218)], 90)
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        before = mux.next_sequence
+        self.adaptive_window(source, [(104, b"e"), (105, b"f"), (106, b"g")])
+        mux.playlist("tv", [(1, source), (2, standby)], now=104, align_switch=True)
+        self.assertIs(mux.source_stream, source)
+        self.assertEqual(mux.next_sequence, before)
+        self.assertIsNone(standby.gateway.last_published_seq)
+
+    def test_adaptive_detects_gap_hidden_by_short_post_gap_run(self):
+        mux = FailoverMux()
+        source = self.real_adaptive_gateway([(100, b"a"), (101, b"b"), (102, b"c")], 0)
+        standby = FakeStream("standby")
+        self.adaptive_window(standby, [(200, b"c"), (201, b"d"), (202, b"e")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        before = mux.next_sequence
+        source.gateway.cache.update({104: (6., b"e"), 105: (6., b"f")})
+        source.gateway.latest = 105
+        self.assertEqual(source.gateway.published(False)[-1][0], 102)
+        mux.playlist("tv", [(1, source), (2, standby)], now=104, align_switch=True)
+        self.assertIs(mux.source_stream, standby)
+        self.assertEqual([x.content for x in mux.history if x.number >= before], [b"d", b"e"])
+
     def test_adaptive_same_source_gap_waits_then_bridges_without_skipping(self):
         mux = FailoverMux()
         source = FakeStream("home")
