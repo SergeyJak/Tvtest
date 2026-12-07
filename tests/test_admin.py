@@ -102,6 +102,41 @@ class AdminTests(unittest.TestCase):
         with self.request("/admin/api/session") as response:
             self.assertEqual(response.status, 200)
 
+    def test_preview_requires_admin_and_proxies_only_valid_media_paths(self):
+        prefix = "/admin/api/preview/" + "a" * 24
+        with patch.object(self.state, "preview", return_value=(200, b"cached-video")) as proxy:
+            for path in (prefix + "/index.m3u8", prefix + "/segment/123.ts"):
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    self.request(path)
+                self.assertEqual(denied.exception.code, 401)
+            proxy.assert_not_called()
+            with self.login():
+                pass
+            for path, mime in ((prefix + "/index.m3u8", "application/vnd.apple.mpegurl"),
+                               (prefix + "/segment/123.ts", "video/mp2t")):
+                with self.request(path) as response:
+                    self.assertEqual(response.headers.get_content_type(), mime)
+                    self.assertEqual(response.read(), b"cached-video")
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(proxy.call_count, 2)
+            for path in (prefix + "/segment/abc.ts", prefix + "/indexXm3u8", prefix + "/status"):
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    self.request(path)
+                self.assertEqual(denied.exception.code, 404)
+            self.assertEqual(proxy.call_count, 2)
+            with self.request("/admin/api/logout", data=b""):
+                pass
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                self.request(prefix + "/segment/123.ts")
+            self.assertEqual(denied.exception.code, 401)
+            self.assertEqual(proxy.call_count, 2)
+        with self.request("/admin/") as response:
+            self.assertIn("media-src 'self' blob:", response.headers["Content-Security-Policy"])
+            self.assertIn(b"preview-video", response.read())
+        with self.request("/admin/hls.light.min.js") as response:
+            self.assertEqual(response.headers.get_content_type(), "text/javascript")
+            self.assertGreater(len(response.read()), 100000)
+
     def test_viewer_rename_requires_auth_and_csrf_header_and_valid_id(self):
         viewer = "a" * 24
         payload = json.dumps({"id": viewer, "name": "Родители"}).encode()
