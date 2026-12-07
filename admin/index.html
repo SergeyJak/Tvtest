@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>HeySmart TV · Администрирование</title>
   <link rel="stylesheet" href="/admin/style.css">
+  <script src="/admin/hls.light.min.js" defer></script>
   <script src="/admin/app.js" defer></script>
 </head>
 <body>
@@ -312,6 +313,15 @@
         <footer class="footer">HeySmart TV <span>●</span> Private infrastructure monitor <span id="footer-time"></span></footer>
       </div>
     </main>
+    <dialog id="stream-preview" class="stream-preview" aria-labelledby="preview-title">
+      <div class="preview-heading">
+        <div><div class="eyebrow">LIVE · БУФЕР КЛИЕНТА</div><h2 id="preview-title">Просмотр потока</h2></div>
+        <button id="preview-close" class="small-outline" type="button" aria-label="Закрыть просмотр">Закрыть ×</button>
+      </div>
+      <video id="preview-video" controls muted playsinline preload="none"></video>
+      <p id="preview-status" role="status" aria-live="polite">Подключение…</p>
+      <p class="section-footnote">Копия опубликованного видеопотока, не захват экрана телевизора. Без дополнительного CDN-слота.</p>
+    </dialog>
   </div>
 </body>
 </html>
