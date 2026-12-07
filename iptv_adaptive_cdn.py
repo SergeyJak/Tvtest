@@ -387,7 +387,8 @@ class AdaptivePool:
         """Replace an unused incompatible reserve, not the selected timeline."""
         mux = tuning.mux
         reg = self.registry
-        if (mux.backup_blocker != "UNVERIFIED_CDN_BOUNDARY"
+        if (mux.backup_blocker not in ("UNVERIFIED_CDN_BOUNDARY", "UNVERIFIED_SOURCE_GAP",
+                                      "REPEATED_SOURCE_SEGMENT")
                 or tuning.adaptive_probe_until is None or now < tuning.adaptive_probe_until
                 or len(tuning.sources) != STEADY_LIMIT
                 or self._startup_limit(tuning, PROBE_LIMIT) <= len(tuning.sources)
@@ -444,6 +445,15 @@ class AdaptivePool:
         raw = mux.playlist(token, candidates, now=now, usage={}, allow_fresh_start=True,
                            align_switch=True)
         if raw:
+            # Keep the latest issued boundary in each retained reserve before
+            # the downloader's rolling time window can evict it. Never assume
+            # sequence equality across providers or allocate another cache.
+            with mux.lock:
+                if mux.history:
+                    anchor = mux.history[-1]
+                    for _, worker in tuning.sources.values():
+                        if worker is not mux.source_stream:
+                            worker.gateway.note_reserve_anchor(anchor.duration, anchor.content)
             self._settle(tuning, now)
             self._probe_continuity_recovery(tuning, now)
         return raw

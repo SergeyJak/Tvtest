@@ -232,7 +232,7 @@ class FailoverMux:
         # A hole farther ahead must not hide this verified next fragment.
         return [(previous + 1, next_segment[0])] if next_segment else []
 
-    def _aligned_switch_window(self, gateway, window):
+    def _aligned_switch_window(self, gateway, window, *, allow_cached_next=False):
         """Use byte-identical cached video as a verified cross-CDN boundary.
 
         None means no common anchor is known, [] means a known overlap is
@@ -249,7 +249,12 @@ class FailoverMux:
                 following = [row for row in window if row[0] > previous]
             if (not following or following[0][0] != previous + 1
                     or any(b[0] != a[0] + 1 for a, b in zip(following, following[1:]))):
-                return []
+                # The standby's own delayed edge may lag the TV. On loss,
+                # release at most one exact next fragment, not its live tail.
+                cached = gateway.cache.get(previous + 1) if allow_cached_next else None
+                if cached is None:
+                    return []
+                following = [(previous + 1, cached[0])]
             return self._new_video_prefix(gateway, following)
         if matches:
             return []
@@ -283,7 +288,7 @@ class FailoverMux:
         seq, duration, payload = rows[0]
         if seq != last + 1 or not payload or payload in self._seen_video():
             return None
-        if now - self.last_progress < self.history[-1].duration:
+        if now < self.last_progress + self.history[-1].duration:
             return False
         self._append(duration, payload, slot, discontinuity=False, now=now)
         self.published_cursors[stream] = (epoch, seq)
@@ -299,11 +304,12 @@ class FailoverMux:
                 return False
             epoch = gateway.cache_epoch
             previous_epoch, last = self.published_cursors.get(stream, (epoch, None))
-            aligned = self._aligned_switch_window(gateway, gateway.published(commit=False))
+            aligned = self._aligned_switch_window(
+                gateway, gateway.published(commit=False), allow_cached_next=True)
             return bool(aligned and (epoch != previous_epoch or last is None or aligned[0][0] > last))
 
     def _publish_from(self, slot, stream, now: float, *, reason: str = "START",
-                      align_switch=False) -> bool:
+                      align_switch=False, allow_cached_next=False) -> bool:
         """Select a worker only when it contributes playable, unseen video."""
         gateway = stream.gateway
         switching = stream is not self.source_stream
@@ -320,34 +326,46 @@ class FailoverMux:
             verify_boundary = align_switch and bool(self.history) and (switching or reset)
             preview = gateway.published(commit=False) if align_switch else None
             if verify_boundary:
-                aligned = self._aligned_switch_window(gateway, preview)
+                aligned = self._aligned_switch_window(
+                    gateway, preview, allow_cached_next=allow_cached_next)
                 if not aligned:
                     self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
                     return False
                 if last is not None and aligned[0][0] <= last:
                     self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
                     return False
-            if switching and last is not None:
+            cached_handoff = (allow_cached_next and bool(aligned) and len(aligned) == 1
+                              and (not preview or aligned[0][0] > preview[-1][0]))
+            if cached_handoff and not self._health(stream)["stable"]:
+                # Ranking may have sampled the previous epoch. Recheck the
+                # current one under the same lock as cache proof and commit.
+                self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
+                return False
+            if switching and last is not None and not cached_handoff:
                 # Looking at a previously used standby must not move its player's cursor.
                 window = preview if align_switch else gateway.published(commit=False)
                 if not window or window[-1][0] <= last:
                     return False
             window = preview if align_switch else gateway.published()
             if aligned is not None:
-                if not window or window[-1][0] < aligned[-1][0]:
+                if not cached_handoff and (not window or window[-1][0] < aligned[-1][0]):
                     return False
                 window = aligned
             elif (align_switch and not switching and last is not None
                   and (bridge := self._cached_bridge(gateway, last, window))):
-                if now - self.last_progress < self.history[-1].duration:
+                if now < self.last_progress + self.history[-1].duration:
                     return False
                 window = bridge
             elif last is not None:
                 window = [row for row in window if row[0] > last]
-            if align_switch and self.history and aligned is None and last is not None and window:
-                # Do not advance to a new run across a missing segment.
-                if (window[0][0] != last + 1
-                        or any(b[0] != a[0] + 1 for a, b in zip(window, window[1:]))):
+            if align_switch and self.history and aligned is None and last is not None:
+                # A short post-gap run can be invisible in Gateway.published().
+                # Distinguish that real hole from normal waiting at the live edge.
+                hidden_gap = (not window and last + 1 not in gateway.cache
+                              and any(seq > last + 1 for seq in gateway.cache))
+                visible_gap = window and (window[0][0] != last + 1
+                    or any(b[0] != a[0] + 1 for a, b in zip(window, window[1:])))
+                if hidden_gap or visible_gap:
                     self.backup_blocker = "UNVERIFIED_SOURCE_GAP"
                     return False
             if (switching or reset) and aligned is None:
@@ -360,15 +378,18 @@ class FailoverMux:
                     if not window:
                         self.backup_blocker = "REPEATED_SOURCE_SEGMENT"
                         return False
-                committed = gateway.published()
-                if not committed or committed[-1][0] < window[-1][0]:
-                    return False
+                if not cached_handoff:
+                    committed = gateway.published()
+                    if not committed or committed[-1][0] < window[-1][0]:
+                        return False
             records = [(seq, duration, gateway.segment(seq)) for seq, duration in window]
             if not records or any(not payload for _, _, payload in records):
                 return False
             if align_switch:
                 # The downloader may reset as soon as its lock is released.
                 # Protect the viewer's next sequence before that can happen.
+                if cached_handoff and not gateway.commit_verified_adaptive_next(epoch, records[-1][0]):
+                    return False
                 gateway.note_adaptive_cursor(epoch, records[-1][0])
         boundary = switching or reset
         for seq, duration, payload in records:
@@ -415,7 +436,7 @@ class FailoverMux:
         # downloader reports healthy. Do not wait for the drain timer.
         for reserve in self._alternates(sources, usage, recovering_continuously=True):
             if self._publish_from(reserve, sources[reserve], now, reason="SOURCE_RESTARTED",
-                                  align_switch=True):
+                                  align_switch=True, allow_cached_next=True):
                 self.backup_blocker = None
                 return True, True
         with gateway.lock:
@@ -453,7 +474,11 @@ class FailoverMux:
             # from its contiguous cache. Do not switch merely on stale download
             # age while that cache is still feeding the television.
             self.backup_blocker = None
-            advanced = current is not None and self._publish_from(selected, current, now, align_switch=align_switch)
+            # For the selected worker the exact-cache path only applies
+            # after an epoch reset; healthy steady playback stays paced.
+            advanced = current is not None and self._publish_from(
+                selected, current, now, align_switch=align_switch,
+                allow_cached_next=align_switch and self.source_health[selected]["stable"])
             epoch_switched = False
             if current is not None and align_switch and not advanced:
                 epoch_switched, advanced = self._recover_epoch(selected, current, sources, usage, now)
@@ -463,20 +488,25 @@ class FailoverMux:
             stalled = now - self.last_progress >= max(PUBLISH_STALL_SECONDS, 2 * target)
             needs_replacement = current is None or (not fresh and not advanced and stalled)
             pressured = current is not None and self.source_health[selected]["pressured"]
-            can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
-            if not epoch_switched and can_switch and (needs_replacement or stalled or pressured):
+            # A proved gap/replay is different from a slow download: waiting
+            # cannot advance this window. Try only a verified continuation now,
+            # even if the ordinary anti-flap cooldown has not elapsed.
+            blocked = (align_switch and not advanced and self.backup_blocker in
+                       ("UNVERIFIED_SOURCE_GAP", "REPEATED_SOURCE_SEGMENT", "UNVERIFIED_CDN_BOUNDARY"))
+            can_switch = current is None or blocked or now - self.last_switch >= SWITCH_COOLDOWN
+            if not epoch_switched and can_switch and (needs_replacement or stalled or pressured or blocked):
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
-                          "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
+                          "PUBLISH_STALL" if stalled or blocked else "BUFFER_PRESSURE")
                 # A verified playable next segment beats waiting for more
                 # headroom after loss. Elective switches keep the buffer gate.
-                recovering = align_switch and (needs_replacement or stalled)
+                recovering = align_switch and (needs_replacement or stalled or blocked)
                 for slot in self._alternates(sources, usage, allow_fresh_start=allow_fresh_start,
                                              recovering_continuously=recovering):
                     # Adaptive continuity is required even in a real outage.
                     # Keep published video instead of silently skipping.
                     if self._publish_from(slot, sources[slot], now, reason=reason,
-                                          align_switch=align_switch):
+                                          align_switch=align_switch, allow_cached_next=recovering):
                         self.backup_blocker = None
                         break
                 else:

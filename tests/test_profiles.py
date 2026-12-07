@@ -1655,7 +1655,10 @@ class ThreeCabinetTests(unittest.TestCase):
         mux, candidates = self.registry.failover_for(tokens[1], cid, player="parents")
         main, backup = dict(candidates)[1], dict(candidates)[2]
         self.fill_cache(main, "original")
-        mux.playlist(tokens[1], [(1, main)], align_switch=True)
+        # Pick an exact deadline across a binary clock boundary. Adding
+        # six seconds then subtracting the old timestamp rounds below six.
+        now = 2 ** 20 - 3 * 2 ** -33
+        mux.playlist(tokens[1], [(1, main)], now=now - 1, align_switch=True)
         anchor = mux.history[-1]
         self.fill_cache(backup, "backup")
         gw = backup.gateway
@@ -1670,12 +1673,15 @@ class ThreeCabinetTests(unittest.TestCase):
             gw.cache[107] = missing
             for seq in range(108, 121):
                 gw.cache.move_to_end(seq)
-        now = time.monotonic()
         mux.last_progress = mux.last_switch = now - 100
         sequence = mux.next_sequence
         for seq in range(101, 114):
+            if seq == 102:
+                mux.playlist(tokens[1], [(2, backup)], now=now - 0.01, align_switch=True)
+                self.assertIsNone(mux.segment_record(sequence))
             mux.playlist(tokens[1], [(2, backup)], now=now, align_switch=True)
             record = mux.segment_record(sequence)
+            self.assertIsNotNone(record, f"Missing expected bridge segment {seq}")
             self.assertEqual(record.content, str(seq).encode())
             self.assertEqual(record.discontinuity, seq == 101)
             sequence += 1
