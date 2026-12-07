@@ -288,7 +288,7 @@ class FailoverMux:
         seq, duration, payload = rows[0]
         if seq != last + 1 or not payload or payload in self._seen_video():
             return None
-        if now - self.last_progress < self.history[-1].duration:
+        if now < self.last_progress + self.history[-1].duration:
             return False
         self._append(duration, payload, slot, discontinuity=False, now=now)
         self.published_cursors[stream] = (epoch, seq)
@@ -353,7 +353,7 @@ class FailoverMux:
                 window = aligned
             elif (align_switch and not switching and last is not None
                   and (bridge := self._cached_bridge(gateway, last, window))):
-                if now - self.last_progress < self.history[-1].duration:
+                if now < self.last_progress + self.history[-1].duration:
                     return False
                 window = bridge
             elif last is not None:
