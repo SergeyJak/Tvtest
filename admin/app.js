@@ -186,7 +186,7 @@
     if (previewAbort) { previewAbort.abort(); previewAbort = null; }
     if (previewHls) { previewHls.destroy(); previewHls = null; }
     const video = $("preview-video"), dialog = $("stream-preview");
-    if (video) { video.pause(); video.removeAttribute("src"); video.load(); }
+    if (video && typeof video.pause === "function") { video.pause(); video.removeAttribute("src"); video.load(); }
     if (dialog?.open) dialog.close();
   }
   function previewFailed(message) {
@@ -249,7 +249,7 @@
   $("preview-video")?.addEventListener("playing", () => text("preview-status", "Воспроизведение опубликованного потока"));
   $("preview-video")?.addEventListener("waiting", () => text("preview-status", "Ожидание видеосегментов…"));
   $("preview-video")?.addEventListener("error", () => { if (previewActive) previewFailed("Не удалось воспроизвести поток в браузере."); });
-  window.addEventListener("pagehide", closePreview);
+  window.addEventListener?.("pagehide", closePreview);
   function renderMultiCdn(data) {
     const card = $("cdn-pilot-panel");
     const sessions = (data.multi_cdn || []).filter(isLiveCdn)
