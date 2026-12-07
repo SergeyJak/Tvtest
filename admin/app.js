@@ -193,6 +193,18 @@
     closePreview();
     window.alert(message);
   }
+  function updatePreviewDetails(data) {
+    if (!previewActive) return;
+    const report = (data?.multi_cdn || []).find(item => item.preview_id === previewActive && isLiveCdn(item));
+    if (!report) { text("preview-details", "Текущие параметры неизвестны"); return; }
+    const selected = report.selected_cabinet;
+    const source = (report.sources || []).find(item => item.cabinet === selected);
+    const cabin = (data.cabins || []).find(item => item.slot === selected);
+    const parts = ["CDN: " + (cabin?.name || "Кабинет " + selected)];
+    if (source?.buffer_seconds != null) parts.push("Буфер: " + duration(source.buffer_seconds));
+    if (source?.errors != null) parts.push("Ошибок CDN: " + n(source.errors));
+    text("preview-details", parts.join(" · "));
+  }
   function openPreview(id, name) {
     if (!/^[0-9a-f]{24}$/.test(id)) return;
     closePreview();
@@ -202,6 +214,7 @@
     const url = "/admin/api/preview/" + id + "/index.m3u8";
     previewActive = id;
     text("preview-title", name);
+    updatePreviewDetails(state.overview);
     text("preview-status", "Подключение к опубликованному буферу…");
     dialog.showModal();
     video.muted = true;
@@ -251,6 +264,7 @@
   $("preview-video")?.addEventListener("error", () => { if (previewActive) previewFailed("Не удалось воспроизвести поток в браузере."); });
   window.addEventListener?.("pagehide", closePreview);
   function renderMultiCdn(data) {
+    updatePreviewDetails(data);
     const card = $("cdn-pilot-panel");
     const sessions = (data.multi_cdn || []).filter(isLiveCdn)
       .sort((a, b) => a.home_cabinet - b.home_cabinet);
