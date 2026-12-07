@@ -144,6 +144,49 @@ class MultiCdnTests(unittest.TestCase):
         self.assertEqual(g.last_published_seq, 215)
         self.assertTrue(mux.history[-1].discontinuity)
 
+    def test_adaptive_cached_handoff_rechecks_health_after_concurrent_epoch_reset(self):
+        for reset_selected in (True, False):
+            with self.subTest(reset_selected=reset_selected):
+                mux = FailoverMux()
+                home = self.real_adaptive_gateway([(i, str(i).encode()) for i in range(12)], 18)
+                rows = [(i, b"8" if i == 214 else f"reserve-{i}".encode())
+                        for i in range(200, 220)]
+                backup = self.real_adaptive_gateway(rows, 90)
+                other = home if reset_selected else self.real_adaptive_gateway(rows, 90)
+                if not reset_selected:
+                    self.quality(other, ratios=(0.2, 0.2, 0.2))
+                with patch("iptv_gateway.time.monotonic", return_value=100):
+                    mux.playlist("tv", [(1, home)], now=100, align_switch=True)
+                    before = mux.next_sequence
+                if reset_selected:
+                    candidates = [(1, home), (2, backup)]
+                else:
+                    # The selected worker is gone. The faster reserve resets
+                    # between ranking and reading its candidate segment.
+                    candidates = [(2, other), (3, backup)]
+                health = mux._health
+
+                def snapshot_then_reset(stream):
+                    snapshot = health(stream)
+                    if stream is other and stream.gateway.cache_epoch == 0:
+                        g = stream.gateway
+                        with g.lock:
+                            g._reset_cache_epoch()
+                            g.delay = 90
+                            g.cache.update({214: (6., b"8"), 215: (6., b"warming")})
+                            g.latest = 215
+                            del g.status  # Real Gateway reports the new epoch is warming.
+                        self.assertTrue(snapshot["stable"])
+                    return snapshot
+
+                with patch.object(mux, "_health", side_effect=snapshot_then_reset):
+                    with patch("iptv_gateway.time.monotonic", return_value=107):
+                        mux.playlist("tv", candidates, now=107, align_switch=True)
+                self.assertIs(mux.source_stream, backup)
+                self.assertEqual([x.content for x in mux.history if x.number >= before],
+                                 [b"reserve-215"])
+                self.assertIsNone(other.gateway.last_published_seq)
+
     def test_adaptive_handoff_rejects_repeated_cached_next(self):
         mux = FailoverMux()
         source = FakeStream("home")

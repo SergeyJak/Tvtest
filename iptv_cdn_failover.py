@@ -336,6 +336,11 @@ class FailoverMux:
                     return False
             cached_handoff = (allow_cached_next and bool(aligned) and len(aligned) == 1
                               and (not preview or aligned[0][0] > preview[-1][0]))
+            if cached_handoff and not self._health(stream)["stable"]:
+                # Ranking may have sampled the previous epoch. Recheck the
+                # current one under the same lock as cache proof and commit.
+                self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
+                return False
             if switching and last is not None and not cached_handoff:
                 # Looking at a previously used standby must not move its player's cursor.
                 window = preview if align_switch else gateway.published(commit=False)
