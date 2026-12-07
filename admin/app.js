@@ -195,7 +195,8 @@
   }
   function updatePreviewDetails(data) {
     if (!previewActive) return;
-    const report = (data?.multi_cdn || []).find(item => item.preview_id === previewActive && isLiveCdn(item));
+    const report = (data?.multi_cdn || []).find(item => isLiveCdn(item) &&
+      (item.preview_id === previewActive || item.viewer_devices?.some(device => device.preview_id === previewActive)));
     if (!report) { text("preview-details", "Текущие параметры неизвестны"); return; }
     const selected = report.selected_cabinet;
     const source = (report.sources || []).find(item => item.cabinet === selected);
@@ -321,10 +322,11 @@
         row.append(element("span", "cdn-source-note", "Устройство определено приблизительно"));
       tile.append(row);
       const actions = element("div", "viewer-actions");
-      if (session.preview_id) {
+      const previewId = device ? device.preview_id : session.preview_id;
+      if (previewId) {
         const preview = element("button", "viewer-rename viewer-preview", "▶ Смотреть");
         preview.type = "button";
-        preview.dataset.preview = session.preview_id;
+        preview.dataset.preview = previewId;
         preview.dataset.name = (device?.name || fallback) + " · " + session.channel;
         actions.append(preview);
       }
