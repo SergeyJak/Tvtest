@@ -6,24 +6,11 @@ import hmac
 import secrets
 import threading
 import time
-from dataclasses import dataclass
 
 from iptv_profile_gateway import (
     ProfileRegistry, Tuning, ManifestCheckpoint, ManifestSelection,
     FailoverMux, SESSION_IDLE_SECONDS, MAX_GUESTS_PER_SOURCE,
 )
-
-
-@dataclass
-class MultiOutputTuning(Tuning):
-    player_limit: int = 2
-
-    def note_player(self, player, now):
-        if player is not None:
-            self.players.pop(player, None)
-            self.players[player] = now
-            if len(self.players) > self.player_limit:
-                del self.players[next(iter(self.players))]
 
 
 class MultiOutputProfileRegistry(ProfileRegistry):
@@ -66,7 +53,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             if old_key == key or old.mux.home_slot != key[0]:
                 continue
             if player in old.players:
-                old.players.pop(player, None)
+                old.forget_player(player)
                 if not any(now - seen < SESSION_IDLE_SECONDS for seen in old.players.values()):
                     self._end_tuning(old_key)
 
@@ -194,7 +181,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
             session_key = self._session_key(home, cid)
             if self.adaptive_pool is not None:
                 return self.adaptive_pool.select(home, manager, wanted, session_key, player, now,
-                                                 MultiOutputTuning, ManifestCheckpoint, denial)
+                                                 Tuning, ManifestCheckpoint, denial)
             multi = isinstance(session_key, tuple)
             tuning = self.tunings.get(session_key)
             retuning = tuning is not None and tuning.mux.channel_id != cid
@@ -310,7 +297,7 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     self.failovers[key] = mux
                 elif not require_ready:
                     mux.restart_session(time.monotonic())
-                tuning = self.tunings[session_key] = MultiOutputTuning(mux, manager, checkpoint, player_limit=32 if multi else 2)
+                tuning = self.tunings[session_key] = Tuning(mux, manager, checkpoint, player_limit=32 if multi else 2)
             if multi and manager.max_streams == 1 and new_selection:
                 for old_key, old in list(self.tunings.items()):
                     if old_key != session_key and old.mux.home_slot == home:
@@ -504,6 +491,8 @@ class MultiOutputProfileRegistry(ProfileRegistry):
                     report["source_viewer_load"] = load
                     if report["tuned"]:
                         report["viewer_devices"] = self._monitor_viewers(tuning, now)
+                        if not tuning.players and self._preview_available(tuning, now):
+                            report["preview_id"] = tuning.preview_id
                         usage = self._guest_usage(tuning.mux.home_slot, now, exclude_channel=tuning.mux.channel_id)
                         sources = []
                         for slot, worker in tuning.candidates():

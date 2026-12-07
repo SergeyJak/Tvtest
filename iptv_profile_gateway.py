@@ -103,14 +103,24 @@ class Tuning:
     adaptive_startup_rotations: int = 0
     adaptive_last_rotation_at: float | None = None
     adaptive_startup_events: list = field(default_factory=list)
+    preview_id: str = field(default_factory=lambda: secrets.token_hex(12))
+
+    player_limit: int = 2
+    viewer_previews: dict = field(default_factory=dict, repr=False)
+
+    def forget_player(self, player):
+        self.players.pop(player, None)
+        self.viewer_previews.pop(player, None)
 
     def note_player(self, player, now):
-        if player is not None:
-            self.players.pop(player, None)
-            self.players[player] = now
-            # The two most recent distinct players suffice to detect overlap.
-            if len(self.players) > 2:
-                del self.players[next(iter(self.players))]
+        if player is None:
+            return
+        seen = self.players.pop(player, None)
+        if seen is None or now - seen >= SESSION_IDLE_SECONDS:
+            self.viewer_previews[player] = secrets.token_hex(12)
+        self.players[player] = now
+        if len(self.players) > self.player_limit:
+            self.forget_player(next(iter(self.players)))
 
     def diagnostics(self, usage, now):
         mux = self.mux
@@ -1056,6 +1066,7 @@ class ProfileRegistry:
         """Admin-only pseudonyms; never expose raw device IDs, IPs or user agents."""
         result = []
         home = tuning.mux.home_slot
+        preview_available = self._preview_available(tuning, now)
         for player, seen in tuning.players.items():
             if now - seen >= SESSION_IDLE_SECONDS:
                 continue
@@ -1066,7 +1077,44 @@ class ProfileRegistry:
                                     identity.encode("utf-8"), "sha256")[:12].hex()
             result.append({"id": viewer_id, "identified": explicit,
                            "last_seen_seconds": round(max(0, now - seen), 1)})
+            if preview_available:
+                result[-1]["preview_id"] = tuning.viewer_previews[player]
         return sorted(result, key=lambda row: row["id"])
+
+    def _preview_available(self, tuning, now):
+        mux = tuning.mux
+        return (not tuning.ended.is_set() and bool(mux.history)
+                and now - mux.last_request < SESSION_IDLE_SECONDS)
+
+    def monitor_preview(self, preview_id, sequence=None):
+        """Passive, admin-only view of issued virtual video. No routing or lease touches."""
+        with self.lock:
+            if (self.store.directory / "multicdn.disabled").exists():
+                return None
+            now = time.monotonic()
+            for tuning in self.tunings.values():
+                if tuning.players:
+                    if not any(key == preview_id and now - tuning.players[player] < SESSION_IDLE_SECONDS
+                               for player, key in tuning.viewer_previews.items()):
+                        continue
+                elif tuning.preview_id != preview_id:
+                    continue
+                mux = tuning.mux
+                with mux.lock:
+                    if not self._preview_available(tuning, now):
+                        return None
+                    if sequence is not None:
+                        return mux.segment(sequence)
+                    lines = ["#EXTM3U", "#EXT-X-VERSION:3",
+                             f"#EXT-X-TARGETDURATION:{mux.target_duration}",
+                             f"#EXT-X-MEDIA-SEQUENCE:{mux.history[0].number}",
+                             f"#EXT-X-DISCONTINUITY-SEQUENCE:{mux.discontinuity_sequence}"]
+                    for entry in mux.history:
+                        if entry.discontinuity:
+                            lines.append("#EXT-X-DISCONTINUITY")
+                        lines.extend((f"#EXTINF:{entry.duration:.3f},", f"segment/{entry.number}.ts"))
+                    return ("\n".join(lines) + "\n").encode("utf-8")
+        return None
 
     def monitor_snapshot(self):
         """Read all cabinets under the same routing lock. Requires the admin credential."""
@@ -1102,6 +1150,8 @@ class ProfileRegistry:
                     report["source_viewer_load"] = load
                     if report["tuned"]:
                         report["viewer_devices"] = self._monitor_viewers(tuning, now)
+                        if not tuning.players and self._preview_available(tuning, now):
+                            report["preview_id"] = tuning.preview_id
                         usage = self._guest_usage(tuning.mux.home_slot, now)
                         sources = []
                         for slot, worker in tuning.candidates():

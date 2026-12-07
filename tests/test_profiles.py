@@ -2555,6 +2555,94 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(len([r for r in self.registry.monitor_snapshot()[1]["multi_cdn"]
                               if r["tuned"]]), 1)
 
+    def check_passive_preview(self, multi):
+        token = self.enable_primary_multi_output() if multi else self.store.get(1)["token"]
+        first, second = self.base_manager.order
+        self.fill_cache(self.base_manager.start(first), "first")
+        status, original = self.fetch_manifest(token, first, "preview-test-tv")
+        self.assertEqual(status, 200)
+        report = next(r for r in self.registry.monitor_snapshot()[1]["multi_cdn"] if r["tuned"])
+        preview_id = report["viewer_devices"][0]["preview_id"]
+        tuning = next(t for t in self.registry.tunings.values() if preview_id in t.viewer_previews.values())
+        mux = tuning.mux
+        state = self.admin_state()
+        # A TV token alone or a guessed preview ID is not a monitor credential.
+        for url in (f"{self.base}/_admin-preview/{preview_id}/index.m3u8",
+                    f"{self.base}/{token}/_admin-preview/{preview_id}/index.m3u8"):
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(url, timeout=3)
+            self.assertEqual(denied.exception.code, 404)
+        with self.request(token, "status") as response:
+            self.assertNotIn("preview_id", json.dumps(json.load(response)))
+        before = (mux.last_request, mux.last_progress, mux.next_sequence,
+                  mux.source_stream, mux.switches, dict(tuning.players),
+                  dict(tuning.sources), dict(self.base_manager.active))
+        code, manifest = state.preview(preview_id + "/index.m3u8")
+        self.assertEqual(code, 200)
+        self.assertNotIn(token.encode(), manifest)
+        self.assertIn(b"#EXT-X-MEDIA-SEQUENCE:", manifest)
+        tv_entries = [line for line in original.splitlines() if line.startswith("/")]
+        paths = [line for line in manifest.decode().splitlines() if line.startswith("segment/")]
+        self.assertEqual(len(paths), len(tv_entries))
+        for path, tv_path in zip(paths, tv_entries):
+            code, payload = state.preview(preview_id + "/" + path)
+            self.assertEqual(code, 200)
+            number = int(path.split("/")[-1].split(".")[0])
+            self.assertEqual(payload, mux.segment(number))
+            self.assertTrue(payload.startswith(b"first-"))
+            self.assertTrue(tv_path.endswith("." + str(number) + ".ts"))
+        after = (mux.last_request, mux.last_progress, mux.next_sequence,
+                 mux.source_stream, mux.switches, dict(tuning.players),
+                 dict(tuning.sources), dict(self.base_manager.active))
+        self.assertEqual(before, after)
+        # Preview must not keep an abandoned TV alive.
+        with mux.lock:
+            mux.last_request = time.monotonic() - 50
+        self.assertEqual(state.preview(preview_id + "/index.m3u8")[0], 404)
+        self.assertEqual(state.preview(preview_id + "/" + paths[0])[0], 404)
+        self.assertLess(mux.last_request, time.monotonic() - 45)
+        # Once the TV starts another channel, old preview URLs cannot attach to it.
+        self.fill_cache(self.base_manager.start(second), "second")
+        self.assertEqual(self.fetch_manifest(token, second, "preview-test-tv")[0], 200)
+        self.assertEqual(state.preview(preview_id + "/index.m3u8")[0], 404)
+        new = next(r for r in self.registry.monitor_snapshot()[1]["multi_cdn"] if r["tuned"])
+        self.assertNotEqual(new["viewer_devices"][0]["preview_id"], preview_id)
+
+    def test_shared_channel_preview_expires_for_retuned_viewer_only(self):
+        token = self.enable_primary_multi_output()
+        first, second = self.base_manager.order
+        self.fill_cache(self.base_manager.start(first), "first")
+
+        def previews(channel):
+            reports = self.registry.monitor_snapshot()[1]["multi_cdn"]
+            devices = next(r["viewer_devices"] for r in reports if r["tuned"] and r["channel_id"] == channel)
+            return {d["id"]: d["preview_id"] for d in devices}
+
+        self.assertEqual(self.fetch_manifest(token, first, "first-tv")[0], 200)
+        viewer, = previews(first)
+        self.assertEqual(self.fetch_manifest(token, first, "second-tv")[0], 200)
+        before = previews(first)
+        other, = before.keys() - {viewer}
+        state = self.admin_state()
+        manifest = state.preview(before[viewer] + "/index.m3u8")[1]
+        segment = next(line for line in manifest.decode().splitlines() if line.startswith("segment/"))
+        self.fill_cache(self.base_manager.start(second), "second")
+        self.assertEqual(self.fetch_manifest(token, second, "first-tv")[0], 200)
+        self.assertEqual(previews(first), {other: before[other]})
+        for path in ("index.m3u8", segment):
+            self.assertEqual(state.preview(before[viewer] + "/" + path)[0], 404)
+            self.assertEqual(state.preview(before[other] + "/" + path)[0], 200)
+        self.assertEqual(state.preview(previews(second)[viewer] + "/index.m3u8")[0], 200)
+        self.assertEqual(self.fetch_manifest(token, first, "first-tv")[0], 200)
+        self.assertNotEqual(previews(first)[viewer], before[viewer])
+        self.assertEqual(state.preview(before[viewer] + "/index.m3u8")[0], 404)
+
+    def test_passive_preview_default_registry(self):
+        self.check_passive_preview(False)
+
+    def test_passive_preview_multi_output_registry(self):
+        self.check_passive_preview(True)
+
     def test_monitor_distinguishes_shared_link_viewers_without_exposing_device_ids(self):
         token = self.enable_primary_multi_output()
         first, second = self.base_manager.order
