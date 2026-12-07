@@ -463,14 +463,19 @@ class FailoverMux:
             stalled = now - self.last_progress >= max(PUBLISH_STALL_SECONDS, 2 * target)
             needs_replacement = current is None or (not fresh and not advanced and stalled)
             pressured = current is not None and self.source_health[selected]["pressured"]
-            can_switch = current is None or now - self.last_switch >= SWITCH_COOLDOWN
-            if not epoch_switched and can_switch and (needs_replacement or stalled or pressured):
+            # A proved gap/replay is different from a slow download: waiting
+            # cannot advance this window. Try only a verified continuation now,
+            # even if the ordinary anti-flap cooldown has not elapsed.
+            blocked = (align_switch and not advanced and self.backup_blocker in
+                       ("UNVERIFIED_SOURCE_GAP", "REPEATED_SOURCE_SEGMENT", "UNVERIFIED_CDN_BOUNDARY"))
+            can_switch = current is None or blocked or now - self.last_switch >= SWITCH_COOLDOWN
+            if not epoch_switched and can_switch and (needs_replacement or stalled or pressured or blocked):
                 reason = ("SOURCE_RESTARTED" if current is None and selected is not None else
                           "SOURCE_UNAVAILABLE" if not fresh else
-                          "PUBLISH_STALL" if stalled else "BUFFER_PRESSURE")
+                          "PUBLISH_STALL" if stalled or blocked else "BUFFER_PRESSURE")
                 # A verified playable next segment beats waiting for more
                 # headroom after loss. Elective switches keep the buffer gate.
-                recovering = align_switch and (needs_replacement or stalled)
+                recovering = align_switch and (needs_replacement or stalled or blocked)
                 for slot in self._alternates(sources, usage, allow_fresh_start=allow_fresh_start,
                                              recovering_continuously=recovering):
                     # Adaptive continuity is required even in a real outage.
