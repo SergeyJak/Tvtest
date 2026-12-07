@@ -53,6 +53,40 @@ class GatewayTests(unittest.TestCase):
             on_recovery = gateway.published()[-1][0]
         self.assertGreaterEqual(on_recovery, during_stall)
 
+    def test_adaptive_reserve_anchor_extends_time_not_memory_budget(self):
+        gateway = g.Gateway('http://upstream.test', delay=30, max_bytes=40,
+                            verify_sequence_restarts=True)
+        for seq in range(24):
+            gateway.cache[seq] = (10.0, bytes([seq]))
+        gateway.total_bytes = 24
+        gateway.note_reserve_anchor(10.0, bytes([2]))
+        gateway._evict()
+        self.assertEqual(next(iter(gateway.cache)), 2)
+        self.assertIn(3, gateway.cache)
+        self.assertGreater(sum(row[0] for row in gateway.cache.values()), 180)
+        # Hard byte ceiling still takes priority over anchor retention.
+        gateway.max_bytes = 10
+        gateway._evict()
+        self.assertLessEqual(gateway.total_bytes, 10)
+        self.assertNotIn(2, gateway.cache)
+
+    def test_reserve_anchor_expires_and_is_not_reused_after_epoch_reset(self):
+        gateway = g.Gateway('http://upstream.test', delay=30,
+                            verify_sequence_restarts=True)
+        for seq in range(24):
+            gateway.cache[seq] = (10.0, bytes([seq]))
+        gateway.total_bytes = 24
+        with patch.object(g.time, 'monotonic', return_value=100):
+            gateway.note_reserve_anchor(10.0, bytes([0]))
+            gateway._evict()
+        self.assertIn(0, gateway.cache)
+        with patch.object(g.time, 'monotonic', return_value=161):
+            gateway._evict()
+        self.assertEqual(next(iter(gateway.cache)), 6)
+        gateway.note_reserve_anchor(10.0, bytes([6]))
+        gateway._reset_cache_epoch()
+        self.assertIsNone(gateway._reserve_anchor)
+
     def test_gateway_download_caches_segments(self):
         manifest = ('#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:5\n'
                     '#EXTINF:10,\n5.ts\n#EXTINF:10,\n6.ts\n')
