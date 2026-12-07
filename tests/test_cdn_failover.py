@@ -87,6 +87,35 @@ class MultiCdnTests(unittest.TestCase):
                          [b"d", b"e", b"f", b"g"])
         self.assertFalse(any(x.discontinuity for x in mux.history if x.number >= before))
 
+    def test_adaptive_gap_handoff_does_not_wait_for_stall_or_cooldown(self):
+        mux = FailoverMux()
+        source, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        before = mux.next_sequence
+        self.adaptive_window(source, [(104, b"e"), (105, b"f"), (106, b"g")])
+        self.adaptive_window(backup, [(200, b"c"), (201, b"d"), (202, b"e")])
+        self.quality(backup, buffer=0)
+        # Only four seconds since progress and the initial source selection.
+        # A known gap may bypass the timers, but not the exact video proof.
+        mux.playlist("tv", [(1, source), (2, backup)], now=104, align_switch=True)
+        self.assertIs(mux.source_stream, backup)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [b"d", b"e"])
+        self.assertEqual(mux.switch_events[-1]["reason"], "PUBLISH_STALL")
+
+    def test_adaptive_gap_cannot_jump_early_to_unaligned_reserve(self):
+        mux = FailoverMux()
+        source, backup = FakeStream("home"), FakeStream("backup")
+        self.adaptive_window(source, [(100, b"a"), (101, b"b"), (102, b"c")])
+        mux.playlist("tv", [(1, source)], now=100, align_switch=True)
+        before = mux.next_sequence
+        self.adaptive_window(source, [(104, b"e"), (105, b"f"), (106, b"g")])
+        self.adaptive_window(backup, [(200, b"x"), (201, b"y"), (202, b"z")])
+        mux.playlist("tv", [(1, source), (2, backup)], now=104, align_switch=True)
+        self.assertIs(mux.source_stream, source)
+        self.assertEqual(mux.next_sequence, before)
+
     def test_adaptive_epoch_reset_waits_for_verified_anchor(self):
         mux = FailoverMux()
         source = FakeStream("home")
