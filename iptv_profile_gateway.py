@@ -103,6 +103,7 @@ class Tuning:
     adaptive_startup_rotations: int = 0
     adaptive_last_rotation_at: float | None = None
     adaptive_startup_events: list = field(default_factory=list)
+    preview_id: str = field(default_factory=lambda: secrets.token_hex(12))
 
     def note_player(self, player, now):
         if player is not None:
@@ -1068,6 +1069,37 @@ class ProfileRegistry:
                            "last_seen_seconds": round(max(0, now - seen), 1)})
         return sorted(result, key=lambda row: row["id"])
 
+    def _preview_available(self, tuning, now):
+        mux = tuning.mux
+        return (not tuning.ended.is_set() and bool(mux.history)
+                and now - mux.last_request < SESSION_IDLE_SECONDS)
+
+    def monitor_preview(self, preview_id, sequence=None):
+        """Passive, admin-only view of issued virtual video. No routing or lease touches."""
+        with self.lock:
+            if (self.store.directory / "multicdn.disabled").exists():
+                return None
+            now = time.monotonic()
+            for tuning in self.tunings.values():
+                if tuning.preview_id != preview_id:
+                    continue
+                mux = tuning.mux
+                with mux.lock:
+                    if not self._preview_available(tuning, now):
+                        return None
+                    if sequence is not None:
+                        return mux.segment(sequence)
+                    lines = ["#EXTM3U", "#EXT-X-VERSION:3",
+                             f"#EXT-X-TARGETDURATION:{mux.target_duration}",
+                             f"#EXT-X-MEDIA-SEQUENCE:{mux.history[0].number}",
+                             f"#EXT-X-DISCONTINUITY-SEQUENCE:{mux.discontinuity_sequence}"]
+                    for entry in mux.history:
+                        if entry.discontinuity:
+                            lines.append("#EXT-X-DISCONTINUITY")
+                        lines.extend((f"#EXTINF:{entry.duration:.3f},", f"segment/{entry.number}.ts"))
+                    return ("\n".join(lines) + "\n").encode("utf-8")
+        return None
+
     def monitor_snapshot(self):
         """Read all cabinets under the same routing lock. Requires the admin credential."""
         with self.lock:
@@ -1102,6 +1134,8 @@ class ProfileRegistry:
                     report["source_viewer_load"] = load
                     if report["tuned"]:
                         report["viewer_devices"] = self._monitor_viewers(tuning, now)
+                        if self._preview_available(tuning, now):
+                            report["preview_id"] = tuning.preview_id
                         usage = self._guest_usage(tuning.mux.home_slot, now)
                         sources = []
                         for slot, worker in tuning.candidates():
