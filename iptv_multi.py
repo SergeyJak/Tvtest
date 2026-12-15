@@ -772,21 +772,27 @@ def make_multi_handler(manager: MultiGateway, token: str,
                         if handoff and handoff_stream.upstream_started_at is not None:
                             deadline = max(requested_at, handoff_stream.upstream_started_at) + request_manager.startup_wait
                             handoff = False
-                        if (tuning is not None and tuning.adaptive_last_rotation_at is not None
-                                and tuning.adaptive_last_rotation_at >= manifest_started_at
-                                and not rotation_budget_added and not handoff and not admission_pending):
-                            # Give the replacement one additional bounded
-                            # startup window, not a fresh deadline per probe.
-                            deadline += request_manager.startup_wait
-                            rotation_budget_added = True
-                            if tuning.adaptive_rotation_delayed:
-                                delayed_rotation_at = tuning.adaptive_last_rotation_at
-                                normal_rotation_deadline = deadline
-                                rotation_hard_deadline = max(
-                                    deadline, delayed_rotation_at
-                                    + max(request_manager.timeout * 2, 1.0)
-                                    + request_manager.startup_wait)
-                                deadline = rotation_hard_deadline
+                        rotation_at = tuning.adaptive_last_rotation_at if tuning is not None else None
+                        if (rotation_at is not None and not rotation_budget_added
+                                and not handoff and not admission_pending):
+                            rotated_during_request = rotation_at >= manifest_started_at
+                            shared_deadline = (rotation_at + max(request_manager.timeout * 2, 1.0)
+                                               + request_manager.startup_wait
+                                               if tuning.adaptive_rotation_delayed else None)
+                            joining_delayed_rotation = (shared_deadline is not None
+                                                         and requested_at < shared_deadline)
+                            if rotated_during_request or joining_delayed_rotation:
+                                rotation_budget_added = True
+                                if rotated_during_request:
+                                    # One extra bounded window per original request.
+                                    deadline += request_manager.startup_wait
+                                if shared_deadline is not None:
+                                    # A retry during drain inherits the same absolute cap;
+                                    # it must not restart the rotation's wait budget.
+                                    delayed_rotation_at = rotation_at
+                                    normal_rotation_deadline = deadline
+                                    rotation_hard_deadline = max(deadline, shared_deadline)
+                                    deadline = rotation_hard_deadline
                         if (delayed_rotation_at is not None
                                 and tuning.adaptive_last_rotation_at == delayed_rotation_at
                                 and tuning.adaptive_rotation_upstream_at is not None):

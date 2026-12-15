@@ -1995,8 +1995,10 @@ class ThreeCabinetTests(unittest.TestCase):
             self.assertEqual(clock[0] - started, 1)
 
     def test_rotated_manifest_waits_for_replacement_admission_with_a_hard_cap(self):
-        for admitted, expected_elapsed in ((True, 3.25), (False, 3.75)):
-            with self.subTest(admitted=admitted):
+        for arrived, admitted, expected_elapsed in (
+                (0, True, 3.25), (0, False, 3.75),
+                (1, True, 3.25), (1, False, 3.75), (4, False, 5)):
+            with self.subTest(arrived=arrived, admitted=admitted):
                 tokens, managers = self.adaptive_setup()
                 owner = managers[1]
                 owner.startup_wait = owner.timeout = 1
@@ -2005,7 +2007,11 @@ class ThreeCabinetTests(unittest.TestCase):
                 self.registry.failover_for(tokens[1], cid)
                 tuning = next(iter(self.registry.tunings.values()))
                 started = time.monotonic()
-                clock = [started]
+                clock = [started + arrived]
+                if arrived:
+                    tuning.adaptive_startup_rotations = 1
+                    tuning.adaptive_last_rotation_at = started + .75
+                    tuning.adaptive_rotation_delayed = True
 
                 def wait(seconds):
                     clock[0] += seconds
