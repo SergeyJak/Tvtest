@@ -164,6 +164,19 @@ class GatewayTests(unittest.TestCase):
         self.assertIsNotNone(status['seconds_since_last_upstream_failure'])
         self.assertNotIn(secret, json.dumps(status))
 
+    def test_unsupported_tags_logged_without_manifest_attributes(self):
+        incidents = []
+        gateway = g.Gateway('http://upstream.test', on_event=lambda *args: incidents.append(args))
+        manifest = ('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="PRIVATE"\n'
+                    '#EXT-X-DISCONTINUITY-SEQUENCE:8\n#EXT-X-DISCONTINUITY\n')
+        with patch.object(g, 'media_manifest', return_value=(manifest, 'http://upstream.test')):
+            gateway.cycle()
+        self.assertIn(('upstream_error',
+                       'MANIFEST_HLS_TAGS: DISCONTINUITY DISCONTINUITY-SEQUENCE KEY',
+                       None), incidents)
+        self.assertEqual(gateway.last_error, 'MANIFEST_unsupported_hls_features')
+        self.assertNotIn('PRIVATE', repr(incidents))
+
     def test_upstream_failure_history_is_bounded_and_counts_types(self):
         gw = g.Gateway('http://upstream.test')
         for _ in range(15):

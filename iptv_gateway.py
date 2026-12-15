@@ -62,6 +62,12 @@ def media_manifest(url: str, timeout: float) -> tuple[str, str]:
     raise ValueError('too_many_master_playlists')
 
 
+class UnsupportedHlsFeatures(ValueError):
+    def __init__(self, tags):
+        super().__init__('unsupported_hls_features')
+        self.tags = tags
+
+
 def parse_media(text: str, base: str) -> tuple[float, list[Segment]]:
     if not text.lstrip('\ufeff').startswith('#EXTM3U'):
         raise ValueError('not_hls')
@@ -69,8 +75,17 @@ def parse_media(text: str, base: str) -> tuple[float, list[Segment]]:
     # tags/key handling. Never silently publish broken HLS output.
     unsupported = ('#EXT-X-KEY:', '#EXT-X-MAP:', '#EXT-X-BYTERANGE:',
                    '#EXT-X-DISCONTINUITY', '#EXT-X-PART:', '#EXT-X-PRELOAD-HINT:')
-    if any(line.strip().startswith(unsupported) for line in text.splitlines()):
-        raise ValueError('unsupported_hls_features')
+    tags = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        for prefix in unsupported:
+            if line.startswith(prefix):
+                tag = ('#EXT-X-DISCONTINUITY-SEQUENCE'
+                       if line.startswith('#EXT-X-DISCONTINUITY-SEQUENCE:')
+                       else prefix.rstrip(':'))
+                tags.add(tag)
+    if tags:
+        raise UnsupportedHlsFeatures(tuple(sorted(tags)))
     sequence, duration, target = 0, None, 6.0
     segments = []
     for raw in text.splitlines():
@@ -299,7 +314,11 @@ class Gateway:
                 'type': label,
                 'sequence': sequence,
             })
-        self._notify_event("upstream_error", label)
+        # Keep the whole allowlist under the incident store's 100-character
+        # limit and within its sanitized alphabet (no manifest attributes).
+        detail = ("MANIFEST_HLS_TAGS: " + " ".join(tag.removeprefix("#EXT-X-") for tag in exc.tags)
+                  if isinstance(exc, UnsupportedHlsFeatures) else label)
+        self._notify_event("upstream_error", detail)
 
     def _upstream(self, fetch, *args):
         slots = self.upstream_slots
