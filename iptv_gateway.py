@@ -314,7 +314,10 @@ class Gateway:
                 'type': label,
                 'sequence': sequence,
             })
-        detail = f"{label} ({', '.join(exc.tags)})" if isinstance(exc, UnsupportedHlsFeatures) else label
+        # Keep the whole allowlist under the incident store's 100-character
+        # limit and within its sanitized alphabet (no manifest attributes).
+        detail = ("MANIFEST_HLS_TAGS: " + " ".join(tag.removeprefix("#EXT-X-") for tag in exc.tags)
+                  if isinstance(exc, UnsupportedHlsFeatures) else label)
         self._notify_event("upstream_error", detail)
 
     def _upstream(self, fetch, *args):

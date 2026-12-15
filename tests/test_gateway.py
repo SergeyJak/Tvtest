@@ -172,8 +172,7 @@ class GatewayTests(unittest.TestCase):
         with patch.object(g, 'media_manifest', return_value=(manifest, 'http://upstream.test')):
             gateway.cycle()
         self.assertIn(('upstream_error',
-                       'MANIFEST_unsupported_hls_features (#EXT-X-DISCONTINUITY, '
-                       '#EXT-X-DISCONTINUITY-SEQUENCE, #EXT-X-KEY)',
+                       'MANIFEST_HLS_TAGS: DISCONTINUITY DISCONTINUITY-SEQUENCE KEY',
                        None), incidents)
         self.assertEqual(gateway.last_error, 'MANIFEST_unsupported_hls_features')
         self.assertNotIn('PRIVATE', repr(incidents))
