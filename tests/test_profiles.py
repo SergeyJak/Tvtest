@@ -1997,7 +1997,7 @@ class ThreeCabinetTests(unittest.TestCase):
     def test_rotated_manifest_waits_for_replacement_admission_with_a_hard_cap(self):
         for arrived, admitted, expected_elapsed in (
                 (0, True, 3.25), (0, False, 3.75),
-                (1, True, 3.25), (1, False, 3.75), (4, False, 5)):
+                (1, True, 3.25), (1, False, 3.75), (3.5, False, 3.75), (4, False, 5)):
             with self.subTest(arrived=arrived, admitted=admitted):
                 tokens, managers = self.adaptive_setup()
                 owner = managers[1]

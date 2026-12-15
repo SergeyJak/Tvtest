@@ -783,7 +783,7 @@ def make_multi_handler(manager: MultiGateway, token: str,
                                                          and requested_at < shared_deadline)
                             if rotated_during_request or joining_delayed_rotation:
                                 rotation_budget_added = True
-                                if rotated_during_request:
+                                if rotated_during_request and shared_deadline is None:
                                     # One extra bounded window per original request.
                                     deadline += request_manager.startup_wait
                                 if shared_deadline is not None:
@@ -791,7 +791,7 @@ def make_multi_handler(manager: MultiGateway, token: str,
                                     # it must not restart the rotation's wait budget.
                                     delayed_rotation_at = rotation_at
                                     normal_rotation_deadline = deadline
-                                    rotation_hard_deadline = max(deadline, shared_deadline)
+                                    rotation_hard_deadline = shared_deadline
                                     deadline = rotation_hard_deadline
                         if (delayed_rotation_at is not None
                                 and tuning.adaptive_last_rotation_at == delayed_rotation_at
