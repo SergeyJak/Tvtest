@@ -102,6 +102,9 @@ class Tuning:
     adaptive_startup_draining: list = field(default_factory=list, repr=False)
     adaptive_startup_rotations: int = 0
     adaptive_last_rotation_at: float | None = None
+    adaptive_rotation_delayed: bool = False
+    adaptive_rotation_upstream_at: float | None = None
+    adaptive_rotation_old_slots: frozenset[int] = field(default_factory=frozenset)
     adaptive_startup_events: list = field(default_factory=list)
     preview_id: str = field(default_factory=lambda: secrets.token_hex(12))
 

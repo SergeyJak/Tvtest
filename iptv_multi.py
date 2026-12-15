@@ -761,6 +761,9 @@ def make_multi_handler(manager: MultiGateway, token: str,
                         # Bound a stuck transport separately from the new source.
                         deadline += max(request_manager.timeout * 2, 1.0)
                     rotation_budget_added = False
+                    delayed_rotation_at = None
+                    rotation_hard_deadline = None
+                    normal_rotation_deadline = None
                     while raw is None and not request_manager.stop.is_set():
                         if admission_pending and tuning.adaptive_first_upstream_at is not None:
                             deadline = max(requested_at, tuning.adaptive_first_upstream_at) + request_manager.startup_wait
@@ -776,6 +779,20 @@ def make_multi_handler(manager: MultiGateway, token: str,
                             # startup window, not a fresh deadline per probe.
                             deadline += request_manager.startup_wait
                             rotation_budget_added = True
+                            if tuning.adaptive_rotation_delayed:
+                                delayed_rotation_at = tuning.adaptive_last_rotation_at
+                                normal_rotation_deadline = deadline
+                                rotation_hard_deadline = max(
+                                    deadline, delayed_rotation_at
+                                    + max(request_manager.timeout * 2, 1.0)
+                                    + request_manager.startup_wait)
+                                deadline = rotation_hard_deadline
+                        if (delayed_rotation_at is not None
+                                and tuning.adaptive_last_rotation_at == delayed_rotation_at
+                                and tuning.adaptive_rotation_upstream_at is not None):
+                            deadline = min(rotation_hard_deadline, max(
+                                normal_rotation_deadline, tuning.adaptive_rotation_upstream_at
+                                + request_manager.startup_wait))
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
@@ -807,6 +824,12 @@ def make_multi_handler(manager: MultiGateway, token: str,
                     self.track_client_failure(cid, "MANIFEST_WARMUP", 503, "manifest")
                     if request_manager.telemetry is not None and not head:
                         context["startup_wait_seconds"] = request_manager.startup_wait
+                        context["manifest_wait_elapsed_seconds"] = round(time.monotonic() - requested_at, 2)
+                        if delayed_rotation_at is not None:
+                            context["rotation_waited_for_drain"] = True
+                            context["rotation_replacement_admitted"] = (
+                                tuning.adaptive_last_rotation_at == delayed_rotation_at
+                                and tuning.adaptive_rotation_upstream_at is not None)
                         request_manager.telemetry.incident(request_manager.telemetry_channel_id(cid),
                                                            "startup_timeout", "MANIFEST_WARMUP_TIMEOUT",
                                                            diagnostics=context)

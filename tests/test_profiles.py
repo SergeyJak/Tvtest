@@ -1557,9 +1557,12 @@ class ThreeCabinetTests(unittest.TestCase):
                 initial[slot].gateway.cache[0] = (6.0, b"partial")
                 initial[slot].gateway.latest = 0
                 initial[slot].gateway.last_segment_download = time.time()
-        # A fresh download, even after 20 seconds of warmup, is not failure.
-        with self.registry.lock:
+        # Keep the old physical request counted until it finishes.
+        # The later, healthy alternative must not take a fourth permit.
+        with self.registry.lock, patch.object(old.finished, "is_set", return_value=False):
             self.registry.adaptive_pool.playlist(tuning, tokens[1], now)
+            self.assertNotIn(5, tuning.sources)
+            self.assertTrue(tuning.adaptive_rotation_delayed)
         self.assertTrue(old.gateway.stop.is_set())
         self.assertFalse(initial[2].gateway.stop.is_set())
         self.assertFalse(initial[3].gateway.stop.is_set())
@@ -1579,10 +1582,15 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertNotIn(4, tuning.sources)
         self.assertEqual(len(tuning.adaptive_startup_draining), 0)
         winner = tuning.sources[5][1]
+        # An original probe admitted late cannot start the replacement clock.
+        tuning.adaptive_rotation_upstream_at = None
+        initial[2].upstream_started_at = now + .01
+        winner.upstream_started_at = now + .02
         self.fill_cache(winner, "winner")
         raw = self.registry.publish_failover(mux, tokens[1], player="parents")
         self.assertIsNotNone(raw)
         self.assertIs(mux.source_stream, winner)
+        self.assertEqual(tuning.adaptive_rotation_upstream_at, now + .02)
         first_window = {s.number: s.content for s in mux.history}
         for slot, (_, worker) in tuning.sources.items():
             if slot != 5:
@@ -1985,6 +1993,43 @@ class ThreeCabinetTests(unittest.TestCase):
             started = clock[0]
             self.assertEqual(self.fetch_tv_url(url)[0], 503)
             self.assertEqual(clock[0] - started, 1)
+
+    def test_rotated_manifest_waits_for_replacement_admission_with_a_hard_cap(self):
+        for admitted, expected_elapsed in ((True, 3.25), (False, 3.75)):
+            with self.subTest(admitted=admitted):
+                tokens, managers = self.adaptive_setup()
+                owner = managers[1]
+                owner.startup_wait = owner.timeout = 1
+                cid = owner.order[0]
+                url = f"{self.base}/{tokens[1]}/channel/{cid}/index.m3u8"
+                self.registry.failover_for(tokens[1], cid)
+                tuning = next(iter(self.registry.tunings.values()))
+                started = time.monotonic()
+                clock = [started]
+
+                def wait(seconds):
+                    clock[0] += seconds
+                    return False
+
+                def publish(*args, **kwargs):
+                    elapsed = clock[0] - started
+                    if elapsed >= .75 and not tuning.adaptive_startup_rotations:
+                        tuning.adaptive_startup_rotations = 1
+                        tuning.adaptive_last_rotation_at = clock[0]
+                        tuning.adaptive_rotation_delayed = True
+                    if admitted and elapsed >= 2.5:
+                        if getattr(tuning, "adaptive_rotation_upstream_at", None) is None:
+                            tuning.adaptive_rotation_upstream_at = clock[0]
+                        if elapsed >= expected_elapsed:
+                            return b"#EXTM3U\n"
+                    return None
+
+                with patch("iptv_multi.time", wraps=time) as http_time, \
+                     patch.object(tuning.ended, "wait", wait), \
+                     patch.object(self.registry, "publish_failover", publish):
+                    http_time.monotonic.side_effect = lambda: clock[0]
+                    self.assertEqual(self.fetch_tv_url(url)[0], 200 if admitted else 503)
+                self.assertAlmostEqual(clock[0] - started, expected_elapsed)
 
     def test_adaptive_pressure_cannot_switch_to_unaligned_reserve(self):
         tokens, managers = self.adaptive_setup()

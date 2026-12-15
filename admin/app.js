@@ -1111,7 +1111,16 @@
     }
     if (d.from_slot != null) parts.push("Был кабинет " + d.from_slot);
     if (d.selected_slot != null) parts.push("Источник " + d.selected_slot);
-    if (d.effective_buffer_delay_seconds != null) parts.push("Запас " + d.effective_buffer_delay_seconds + " с");
+    if (d.contiguous_tail_seconds != null) parts.push("Кэш источника " + d.contiguous_tail_seconds + " с");
+    if (d.effective_buffer_delay_seconds != null) {
+      parts.push("Запас источника вперёд " + d.effective_buffer_delay_seconds + " с");
+    }
+    if (d.seconds_since_published_advance != null) {
+      parts.push("Источник обновился " + d.seconds_since_published_advance + " с назад");
+    }
+    if (d.publish_age_seconds != null) {
+      parts.push("Выходной плейлист обновился " + d.publish_age_seconds + " с назад");
+    }
     return parts.join(" · ");
   }
   async function exportIncidents() {

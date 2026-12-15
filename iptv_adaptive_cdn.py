@@ -263,6 +263,9 @@ class AdaptivePool:
         self._drop(tuning, slot, "STARTUP_NO_VIDEO_PROGRESS")
         tuning.adaptive_startup_rotations += 1
         tuning.adaptive_last_rotation_at = now
+        tuning.adaptive_rotation_delayed = not worker.finished.is_set()
+        tuning.adaptive_rotation_upstream_at = None
+        tuning.adaptive_rotation_old_slots = frozenset(tuning.sources)
         event = {"from_cabinet": slot, "available_replacements": [s for s, _, _ in alternatives],
                  "no_video_progress_seconds": round(age, 1)}
         tuning.adaptive_startup_events.append(event)
@@ -342,6 +345,16 @@ class AdaptivePool:
                        if w.upstream_started_at is not None]
             if started and tuning.adaptive_first_upstream_at is None:
                 tuning.adaptive_first_upstream_at = min(started)
+            rotation_at = tuning.adaptive_last_rotation_at
+            if (tuning.adaptive_rotation_delayed and rotation_at is not None
+                    and tuning.adaptive_rotation_upstream_at is None):
+                admitted = [worker.upstream_started_at
+                            for slot, (_, worker) in tuning.sources.items()
+                            if slot not in tuning.adaptive_rotation_old_slots
+                            and worker.upstream_started_at is not None
+                            and worker.upstream_started_at >= rotation_at]
+                if admitted:
+                    tuning.adaptive_rotation_upstream_at = min(admitted)
 
     def _settle(self, tuning, now):
         mux = tuning.mux

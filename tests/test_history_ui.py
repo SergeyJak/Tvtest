@@ -72,7 +72,11 @@ class HistoryUiTests(unittest.TestCase):
         store.incident(cid, "stream_stalled", "PRIMARY_ONLY", timestamp=ts)
         for offset in range(51):
             store.incident("p2:" + cid, "segment_slow", "SLOW_" + str(offset), timestamp=ts + offset)
-        store.incident("p2:" + cid, "stream_recovered", "RECOVERED", timestamp=ts + 205)
+        store.incident("p2:" + cid, "stream_recovered", "RECOVERED", timestamp=ts + 205,
+                       diagnostics={"contiguous_tail_seconds": 230,
+                                    "effective_buffer_delay_seconds": 0,
+                                    "seconds_since_published_advance": 26.7,
+                                    "publish_age_seconds": 18})
         store.flush()
         with sync_playwright() as playwright:
             chrome = shutil.which("chromium") or shutil.which("google-chrome")
@@ -96,6 +100,10 @@ class HistoryUiTests(unittest.TestCase):
             page.locator("#history-recent button").first.click()
             expect(page.locator(".history-event-row")).to_have_count(1)
             expect(page.locator("#history-event-list")).to_contain_text("RECOVERED")
+            for label in ("Кэш источника 230 с", "Запас источника вперёд 0 с",
+                          "Источник обновился 26.7 с назад",
+                          "Выходной плейлист обновился 18 с назад"):
+                expect(page.locator("#history-event-list")).to_contain_text(label)
             expect(page.locator("#history-event-title")).to_contain_text("Вадим · Россия 24 HD")
             self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
             page.locator("#history-slot").select_option("0")
