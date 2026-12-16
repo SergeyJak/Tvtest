@@ -575,6 +575,7 @@
     const reasons = {
       START:"Начало просмотра", PUBLISH_STALL:"Плейлист перестал продвигаться",
       SOURCE_UNAVAILABLE:"Источник недоступен",
+      VERIFIED_CACHED_RECOVERY:"Продолжили с проверенного резерва",
       HOME_RECOVERED:"Домашний CDN восстановился",
       SOURCE_RESTARTED:"Перезапуск исходного потока"
     };
