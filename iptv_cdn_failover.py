@@ -409,7 +409,8 @@ class FailoverMux:
             if align_switch:
                 # The downloader may reset as soon as its lock is released.
                 # Protect the viewer's next sequence before that can happen.
-                if cached_handoff and not gateway.commit_verified_adaptive_next(epoch, records[-1][0]):
+                if cached_handoff and not gateway.commit_verified_adaptive_next(
+                        epoch, records[-1][0], pace_recovery=cached_recovery):
                     return False
                 gateway.note_adaptive_cursor(epoch, records[-1][0])
         boundary = switching or reset

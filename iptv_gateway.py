@@ -182,6 +182,7 @@ class Gateway:
         self._previous_epoch: tuple[int, float, OrderedDict[int, tuple[float, bytes]]] | None = None
         self._previous_bytes = 0
         self._adaptive_cursor: tuple[int, int] | None = None
+        self._pace_adaptive_recovery = False
         self._reserve_anchor: tuple[int, int, float] | None = None
         self.cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
         self.total_bytes = 0
@@ -358,6 +359,8 @@ class Gateway:
         with self.lock:
             self._expire_previous_epoch(time.monotonic())
             self._adaptive_cursor = None if epoch is None or last is None else (epoch, last)
+            if self._adaptive_cursor is None:
+                self._pace_adaptive_recovery = False
             previous = self._previous_epoch
             if previous is None:
                 return
@@ -370,7 +373,7 @@ class Gateway:
             if not rows:
                 self._discard_previous_epoch()
 
-    def commit_verified_adaptive_next(self, epoch: int, seq: int) -> bool:
+    def commit_verified_adaptive_next(self, epoch: int, seq: int, *, pace_recovery=False) -> bool:
         """Pace a handoff from the boundary already proved by the adaptive mux."""
         with self.lock:
             if (not self.verify_sequence_restarts or self.cache_epoch != epoch
@@ -379,6 +382,7 @@ class Gateway:
                 return False
             self.last_published_seq = seq
             self._last_published_at = time.monotonic()
+            self._pace_adaptive_recovery = self._pace_adaptive_recovery or pace_recovery
             return True
 
     def note_reserve_anchor(self, duration: float, payload: bytes) -> None:
@@ -433,6 +437,7 @@ class Gateway:
         self._retain_published_epoch(time.monotonic())
         self.cache_epoch += 1
         self._reserve_anchor = None
+        self._pace_adaptive_recovery = False
         self.cache = OrderedDict()
         self._segment_refs.clear()
         self._small_rollback_edge = None
@@ -767,6 +772,13 @@ class Gateway:
                                       if seq >= last), None)
                 if forward_index is not None:
                     cutoff = max(cutoff, forward_index)
+                if self._pace_adaptive_recovery and tail[0][0] <= last:
+                    # After a verified cache handoff, the reserve's ordinary
+                    # delay edge can already be several segments ahead. Cap
+                    # all reads (including previews) at the playback clock.
+                    paced, due = self._paced_edge(tail, last, now)
+                    if paced <= cutoff:
+                        cutoff, advanced_at = paced, due
             if commit:
                 if self.last_published_seq != tail[cutoff][0]:
                     self._last_published_at = advanced_at

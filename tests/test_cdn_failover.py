@@ -125,6 +125,28 @@ class MultiCdnTests(unittest.TestCase):
                     self.assertEqual(mux.next_sequence, before + (case == "primary_resumes"))
                     self.assertIsNone(standby.gateway.last_published_seq)
 
+    def test_adaptive_cached_recovery_rapid_manifest_polls_do_not_accelerate_video(self):
+        mux = FailoverMux(home_slot=3)
+        home = FakeStream("home")
+        self.adaptive_window(home, [(100, b"a"), (101, b"b"), (102, b"c")])
+        standby = self.real_adaptive_gateway(
+            [(i, b"c" if i == 214 else f"reserve-{i}".encode()) for i in range(200, 234)], 90)
+        self.quality(standby, ratios=(0.45, 1.7, 0.6), buffer=90)
+        sources = [(3, home), (5, standby)]
+        with patch("iptv_gateway.time.monotonic", return_value=100):
+            mux.playlist("tv", [(3, home)], now=100, align_switch=True)
+            before = mux.next_sequence
+        for now, expected in ((136, 215), (141.99, 215), (142, 216), (148, 217)):
+            with patch("iptv_gateway.time.monotonic", return_value=now):
+                # Registry/mux serialize concurrent reads. Repeated reads at
+                # identical clock time must return the same published edge.
+                for _ in range(4):
+                    mux.playlist("tv", sources, now=now, align_switch=True)
+                    self.assertIs(mux.source_stream, standby)
+                    self.assertEqual(standby.gateway.last_published_seq, expected)
+                    self.assertEqual([x.content for x in mux.history if x.number >= before],
+                                     [f"reserve-{i}".encode() for i in range(215, expected + 1)])
+
     def test_adaptive_handoff_uses_cached_next_before_delayed_standby_edge(self):
         mux = FailoverMux()
         source = FakeStream("home")
