@@ -182,7 +182,7 @@ class Gateway:
         self._previous_epoch: tuple[int, float, OrderedDict[int, tuple[float, bytes]]] | None = None
         self._previous_bytes = 0
         self._adaptive_cursor: tuple[int, int] | None = None
-        self._pace_adaptive_recovery = False
+        self._adaptive_recovery_due: float | None = None
         self._reserve_anchor: tuple[int, int, float] | None = None
         self.cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
         self.total_bytes = 0
@@ -360,7 +360,7 @@ class Gateway:
             self._expire_previous_epoch(time.monotonic())
             self._adaptive_cursor = None if epoch is None or last is None else (epoch, last)
             if self._adaptive_cursor is None:
-                self._pace_adaptive_recovery = False
+                self._adaptive_recovery_due = None
             previous = self._previous_epoch
             if previous is None:
                 return
@@ -382,7 +382,8 @@ class Gateway:
                 return False
             self.last_published_seq = seq
             self._last_published_at = time.monotonic()
-            self._pace_adaptive_recovery = self._pace_adaptive_recovery or pace_recovery
+            if pace_recovery or self._adaptive_recovery_due is not None:
+                self._adaptive_recovery_due = self._last_published_at + self.cache[seq][0]
             return True
 
     def note_reserve_anchor(self, duration: float, payload: bytes) -> None:
@@ -437,7 +438,7 @@ class Gateway:
         self._retain_published_epoch(time.monotonic())
         self.cache_epoch += 1
         self._reserve_anchor = None
-        self._pace_adaptive_recovery = False
+        self._adaptive_recovery_due = None
         self.cache = OrderedDict()
         self._segment_refs.clear()
         self._small_rollback_edge = None
@@ -683,6 +684,26 @@ class Gateway:
             index += 1
         return index, due if index < len(run) - 1 else now
 
+    def _paced_adaptive_recovery(self, runs, last, due, now, commit):
+        """Keep the deadline even if the last issued fragment left the cache."""
+        cached = next((run for run in runs if run[0][0] <= last <= run[-1][0]), None)
+        if now < due:
+            return self._window(cached, last - cached[0][0], commit) if cached else []
+        run = next((run for run in runs if run[0][0] <= last + 1 <= run[-1][0]), None)
+        if not run:
+            return self._window(cached, last - cached[0][0], commit) if cached else []
+        edge = last - run[0][0]
+        advanced_at = None
+        while edge + 1 < len(run) and due <= now:
+            edge += 1
+            advanced_at = due
+            due += run[edge][1]
+        if commit and advanced_at is not None:
+            self.last_published_seq = run[edge][0]
+            self._last_published_at = advanced_at
+            self._adaptive_recovery_due = due
+        return self._window(run, edge, commit)
+
     def published(self, commit: bool = True) -> list[tuple[int, float]]:
         """Publish a monotonic HLS window, including through a missing segment.
 
@@ -703,6 +724,8 @@ class Gateway:
             tail = runs[-1]
             last = self.last_published_seq
             now = time.monotonic()
+            if last is not None and self._adaptive_recovery_due is not None:
+                return self._paced_adaptive_recovery(runs, last, self._adaptive_recovery_due, now, commit)
             if last is None:
                 reserve = self.startup_reserve
                 if self._fast_start_at is not None and now >= self._fast_start_at:
@@ -772,13 +795,6 @@ class Gateway:
                                       if seq >= last), None)
                 if forward_index is not None:
                     cutoff = max(cutoff, forward_index)
-                if self._pace_adaptive_recovery and tail[0][0] <= last:
-                    # After a verified cache handoff, the reserve's ordinary
-                    # delay edge can already be several segments ahead. Cap
-                    # all reads (including previews) at the playback clock.
-                    paced, due = self._paced_edge(tail, last, now)
-                    if paced <= cutoff:
-                        cutoff, advanced_at = paced, due
             if commit:
                 if self.last_published_seq != tail[cutoff][0]:
                     self._last_published_at = advanced_at

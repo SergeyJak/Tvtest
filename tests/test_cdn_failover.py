@@ -147,6 +147,37 @@ class MultiCdnTests(unittest.TestCase):
                     self.assertEqual([x.content for x in mux.history if x.number >= before],
                                      [f"reserve-{i}".encode() for i in range(215, expected + 1)])
 
+    def test_adaptive_cached_recovery_keeps_cadence_when_published_segment_evicted(self):
+        mux = FailoverMux(home_slot=3)
+        home = FakeStream("home")
+        self.adaptive_window(home, [(100, b"a"), (101, b"b"), (102, b"c")])
+        standby = self.real_adaptive_gateway(
+            [(i, b"c" if i == 214 else f"reserve-{i}".encode()) for i in range(200, 234)], 90)
+        self.quality(standby, ratios=(0.45, 1.7, 0.6), buffer=90)
+        sources = [(3, home), (5, standby)]
+        with patch("iptv_gateway.time.monotonic", return_value=100):
+            mux.playlist("tv", [(3, home)], now=100, align_switch=True)
+            before = mux.next_sequence
+        g = standby.gateway
+        g.cache[215] = (5., g.cache[215][1])
+        g.cache[216] = (7., g.cache[216][1])
+        g.cache[217] = (4., g.cache[217][1])
+        with patch("iptv_gateway.time.monotonic", return_value=136):
+            mux.playlist("tv", sources, now=136, align_switch=True)
+            self.assertEqual(g.last_published_seq, 215)
+        # Repeatedly simulate byte-budget eviction of the published edge.
+        for evicted_through, soon, due in ((215, 140.99, 141), (216, 147.99, 148), (217, 151.99, 152)):
+            for seq in list(g.cache):
+                if seq <= evicted_through:
+                    g.cache.pop(seq)
+            for now, expected in ((soon, evicted_through), (due, evicted_through + 1)):
+                with patch("iptv_gateway.time.monotonic", return_value=now):
+                    for _ in range(4):
+                        mux.playlist("tv", sources, now=now, align_switch=True)
+                        self.assertEqual(g.last_published_seq, expected)
+                        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                                         [f"reserve-{i}".encode() for i in range(215, expected + 1)])
+
     def test_adaptive_handoff_uses_cached_next_before_delayed_standby_edge(self):
         mux = FailoverMux()
         source = FakeStream("home")
