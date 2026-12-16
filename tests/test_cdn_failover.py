@@ -76,6 +76,55 @@ class MultiCdnTests(unittest.TestCase):
         self.quality(stream)
         return stream
 
+    def test_adaptive_stall_uses_slow_reserve_only_with_proven_cached_headroom(self):
+        for case in ("aligned", "no_anchor", "gap", "replay", "too_short", "stale",
+                     "busy", "primary_resumes", "healthy_reserve"):
+            with self.subTest(case=case):
+                mux = FailoverMux(home_slot=3)
+                current = FakeStream("current")
+                self.adaptive_window(current, [(100, b"a"), (101, b"b"), (102, b"c")])
+                self.quality(current)
+                rows = [(i, f"reserve-{i}".encode()) for i in range(200, 220)]
+                rows[14] = (214, b"x" if case == "no_anchor" else b"c")
+                if case == "gap":
+                    rows = [row for row in rows if row[0] != 216]
+                if case == "replay":
+                    rows[15] = (215, b"b")
+                if case == "too_short":
+                    rows = rows[:16]
+                standby = self.real_adaptive_gateway(rows, 90)
+                self.quality(standby, ratios=(0.45, 1.7, 0.6), buffer=90, ready=case != "stale")
+                candidates = [(3, current), (5, standby)]
+                healthy = None
+                if case == "healthy_reserve":
+                    healthy = self.real_adaptive_gateway(rows, 90)
+                    candidates.append((2, healthy))
+                with patch("iptv_gateway.time.monotonic", return_value=100):
+                    mux.playlist("tv", [(3, current)], now=100, align_switch=True)
+                    before = mux.next_sequence
+                with patch("iptv_gateway.time.monotonic", return_value=113):
+                    mux.playlist("tv", candidates, now=113, align_switch=True)
+                    self.assertIs(mux.source_stream, current)
+                # The viewer-facing list has stalled even if the source probe
+                # still calls the last download fresh. Do not fast-forward.
+                if case == "primary_resumes":
+                    self.adaptive_window(current, [(100, b"a"), (101, b"b"), (102, b"c"), (103, b"d")])
+                with patch("iptv_gateway.time.monotonic", return_value=136):
+                    mux.playlist("tv", candidates, now=136, align_switch=True,
+                                 usage={5: 1} if case == "busy" else {})
+                if case in ("aligned", "healthy_reserve"):
+                    self.assertIs(mux.source_stream, healthy or standby)
+                    self.assertEqual([x.content for x in mux.history if x.number >= before],
+                                     [b"reserve-215"])
+                    self.assertEqual(mux.history[-1].number, before)
+                    self.assertTrue(mux.history[-1].discontinuity)
+                    if healthy is None:
+                        self.assertEqual(standby.gateway.last_published_seq, 215)
+                else:
+                    self.assertIs(mux.source_stream, current)
+                    self.assertEqual(mux.next_sequence, before + (case == "primary_resumes"))
+                    self.assertIsNone(standby.gateway.last_published_seq)
+
     def test_adaptive_handoff_uses_cached_next_before_delayed_standby_edge(self):
         mux = FailoverMux()
         source = FakeStream("home")

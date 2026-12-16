@@ -22,6 +22,7 @@ RETIRED_SEGMENT_SECONDS = 120.0
 SWITCH_COOLDOWN = 18.0
 PUBLISH_STALL_SECONDS = 18.0
 QUALITY_SAMPLES = 3
+RECOVERY_CACHE_SEGMENTS = 3
 START_SPEED_MARGIN = 0.20
 SESSION_IDLE_SECONDS = 45.0
 MAX_GUESTS_PER_SOURCE = 1  # Reserve capacity for the source's owner.
@@ -109,6 +110,7 @@ class FailoverMux:
             "ready": ready,
             "fresh": fresh,
             "stable": stable,
+            "clean": clean,
             "pressured": pressured,
             "transfer_ratio": ratio,
             "transfer_samples": samples,
@@ -128,11 +130,13 @@ class FailoverMux:
         }
 
     def _alternates(self, streams, usage: dict[int, int], *, allow_fresh_start=False,
-                    recovering_continuously=False):
+                    recovering_continuously=False, cached_recovery=False):
         """Choose stable alternatives; home breaks a speed tie."""
         eligible = [slot for slot, stream in streams.items()
                     if stream is not self.source_stream
-                    and self.source_health[slot]["stable"]
+                    and (self.source_health[slot]["stable"] if not cached_recovery else
+                         (self.source_health[slot]["fresh"] and self.source_health[slot]["clean"]
+                          and not self.source_health[slot]["stable"]))
                     and (self.source_slot is None or recovering_continuously
                          or self.source_health[slot]["switch_ready"])
                     and (slot == self.home_slot or
@@ -155,7 +159,7 @@ class FailoverMux:
                 ordered.insert(0, self.home_slot)
         # With no proven stable source, the initial home may still be playable.
         # Never use this exception for switching an existing viewer.
-        if self.source_slot is None and not ordered:
+        if self.source_slot is None and not ordered and not cached_recovery:
             if allow_fresh_start:
                 ordered = sorted((slot for slot in streams if self.source_health[slot]["fresh"]),
                                  key=rank, reverse=True)
@@ -309,7 +313,7 @@ class FailoverMux:
             return bool(aligned and (epoch != previous_epoch or last is None or aligned[0][0] > last))
 
     def _publish_from(self, slot, stream, now: float, *, reason: str = "START",
-                      align_switch=False, allow_cached_next=False) -> bool:
+                      align_switch=False, allow_cached_next=False, cached_recovery=False) -> bool:
         """Select a worker only when it contributes playable, unseen video."""
         gateway = stream.gateway
         switching = stream is not self.source_stream
@@ -334,9 +338,26 @@ class FailoverMux:
                 if last is not None and aligned[0][0] <= last:
                     self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
                     return False
-            cached_handoff = (allow_cached_next and bool(aligned) and len(aligned) == 1
-                              and (not preview or aligned[0][0] > preview[-1][0]))
-            if cached_handoff and not self._health(stream)["stable"]:
+            if cached_recovery:
+                # A recent slow transfer alone is not a reason to keep a
+                # stopped viewer waiting. Require a unique byte-identical
+                # boundary, then three contiguous unseen segments in cache.
+                if not aligned:
+                    return False
+                health = self._health(stream)
+                if not health["fresh"] or not health["clean"]:
+                    return False
+                first = aligned[0][0]
+                ahead = [(seq, gateway.cache[seq][0])
+                         for seq in range(first, first + RECOVERY_CACHE_SEGMENTS)
+                         if seq in gateway.cache]
+                if len(self._new_video_prefix(gateway, ahead)) != RECOVERY_CACHE_SEGMENTS:
+                    return False
+                aligned = ahead[:1]  # Resume at the next segment, not the live edge.
+            cached_handoff = cached_recovery or (
+                allow_cached_next and bool(aligned) and len(aligned) == 1
+                and (not preview or aligned[0][0] > preview[-1][0]))
+            if cached_handoff and not cached_recovery and not self._health(stream)["stable"]:
                 # Ranking may have sampled the previous epoch. Recheck the
                 # current one under the same lock as cache proof and commit.
                 self.backup_blocker = "UNVERIFIED_CDN_BOUNDARY"
@@ -510,7 +531,20 @@ class FailoverMux:
                         self.backup_blocker = None
                         break
                 else:
-                    self.backup_blocker = self.backup_blocker or "NO_READY_BACKUP"
+                    # Only a genuinely stuck viewer may use slower cached
+                    # footage, and only after all quality-qualified reserves.
+                    resumed = False
+                    if align_switch and self.history and not advanced and (stalled or current is None):
+                        for slot in self._alternates(sources, usage, recovering_continuously=True,
+                                                     cached_recovery=True):
+                            if self._publish_from(slot, sources[slot], now, reason="VERIFIED_CACHED_RECOVERY",
+                                                  align_switch=True, allow_cached_next=True,
+                                                  cached_recovery=True):
+                                self.backup_blocker = None
+                                resumed = True
+                                break
+                    if not resumed:
+                        self.backup_blocker = self.backup_blocker or "NO_READY_BACKUP"
             elif not epoch_switched and not can_switch and (needs_replacement or stalled or pressured):
                 self.backup_blocker = self.backup_blocker or "SWITCH_COOLDOWN"
 

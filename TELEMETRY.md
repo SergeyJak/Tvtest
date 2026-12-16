@@ -109,6 +109,10 @@ on startup. All timestamps in the export are UTC.
   limit and occupying channels at the time of refusal. A manifest startup
   timeout also records the candidates when Multi-CDN is active. Repeated polls
   with the same blocked selection and eligibility produce one decision entry.
+  `VERIFIED_CACHED_RECOVERY` means virtual output actually stopped and only a
+  fresh reserve with recent slow transfers could continue: it had a unique
+  matching boundary and at least three new consecutive fragments in cache.
+  A fresh reserve without a verified boundary cannot cause a jump.
 
 **Очистить журнал** shows a destructive confirmation dialog, then deletes
 *all stored incidents* (not only the selected period) from the on-VPS SQLite
