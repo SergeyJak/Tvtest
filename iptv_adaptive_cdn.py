@@ -8,7 +8,7 @@ from __future__ import annotations
 import secrets
 import time
 
-from iptv_cdn_failover import FailoverMux, SESSION_IDLE_SECONDS
+from iptv_cdn_failover import FailoverMux, PUBLISH_STALL_SECONDS, SESSION_IDLE_SECONDS
 
 PROBE_LIMIT = 3
 STEADY_LIMIT = 2
@@ -35,6 +35,12 @@ class AdaptivePool:
         if pair:
             tuning.unavailable[slot] = {"state": reason}
             self.registry._release_unused([pair])
+            _, worker = pair
+            # This applies to every pruning path (lost/unhealthy probes,
+            # reclaims and rotations). A stop signal doesn't end upstream I/O.
+            if (worker.gateway.stop.is_set() and not worker.finished.is_set()
+                    and worker not in tuning.adaptive_startup_draining):
+                tuning.adaptive_startup_draining.append(worker)
 
     def _options(self, tuning, now):
         reg = self.registry
@@ -259,7 +265,6 @@ class AdaptivePool:
             route = reg.routes.get(row["token"])
             if route is not None and reg._same_subscription(failed_manager, route[0]):
                 tuning.reserve_retry_after[row["slot"]] = now + RETRY_SECONDS
-        tuning.adaptive_startup_draining.append(worker)
         self._drop(tuning, slot, "STARTUP_NO_VIDEO_PROGRESS")
         tuning.adaptive_startup_rotations += 1
         tuning.adaptive_last_rotation_at = now
@@ -413,7 +418,10 @@ class AdaptivePool:
         target = (mux.source_health[mux.source_slot]["target_seconds"]
                   if selected is not None and selected[1] is mux.source_stream
                   else max(targets, default=6))
-        wait = max(BAD_RESERVE_SECONDS, 2 * target)
+        # Score bad downloads separately; here the viewer's output has
+        # stopped. Start checking a spare slot as soon as the mux considers
+        # the timeline stalled, not after a second, longer reserve timeout.
+        wait = max(PUBLISH_STALL_SECONDS, 2 * target)
         if now - mux.last_progress < wait:
             return
         unaligned = [(slot, worker) for slot, (_, worker) in tuning.sources.items()
@@ -425,7 +433,7 @@ class AdaptivePool:
                      and not mux.has_aligned_reserve(worker)]
         if not unaligned:
             return
-        slot, reserve = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
+        slot, _ = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
         owner = tuning.manager
         availability = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
         for replacement, manager, cid in self._options(tuning, now):
@@ -434,9 +442,15 @@ class AdaptivePool:
                 # Admit independently first: if there is no capacity, retain
                 # the existing standby. Count any draining request in budget.
                 tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
-                tuning.adaptive_startup_draining.append(reserve)
                 tuning.adaptive_bad_since.pop(slot, None)
                 self._drop(tuning, slot, "UNALIGNED_RESERVE")
+                if owner.telemetry is not None:
+                    owner.telemetry.incident(
+                        owner.telemetry_channel_id(mux.channel_id),
+                        "cdn_probe_rotated", "UNALIGNED_RESERVE_PROBE",
+                        diagnostics={"from_cabinet": slot, "available_replacements": [replacement],
+                                     "publish_age_seconds": round(now - mux.last_progress, 1),
+                                     "threshold_seconds": round(wait, 1)})
                 return
 
     def playlist(self, tuning, token, now):
