@@ -1816,8 +1816,12 @@ class ThreeCabinetTests(unittest.TestCase):
         with self.registry.lock:
             for slot in list(tuning.sources):
                 if slot not in (1, 2):
+                    removed = tuning.sources[slot][1]
                     tuning.reserve_retry_after[slot] = now + 120
                     pool._drop(tuning, slot, "PROBE_LOST")
+                    # These assertions isolate the simulated stall clock
+                    # after capacity is free, not the real thread's drain.
+                    self.assertTrue(removed.finished.wait(timeout=2))
             tuning.adaptive_probe_until = now
             unrelated.upstream_started_at = now
             pool.playlist(tuning, tokens[1], now)
@@ -1871,6 +1875,7 @@ class ThreeCabinetTests(unittest.TestCase):
             tuning.reserve_retry_after[1] = t + 120
             tuning.reserve_retry_after[4] = t + 120
             pool._drop(tuning, 1, "WORKER_STOPPED")
+            self.assertTrue(primary.finished.wait(timeout=2))
             pool.playlist(tuning, tokens[1], t + 30)
             self.assertIn(5, tuning.sources)
             self.assertEqual(len(tuning.sources), 2)

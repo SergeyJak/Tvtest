@@ -368,6 +368,7 @@ class FailoverMux:
                 if not window or window[-1][0] <= last:
                     return False
             window = preview if align_switch else gateway.published()
+            same_cache_step = False
             if aligned is not None:
                 if not cached_handoff and (not window or window[-1][0] < aligned[-1][0]):
                     return False
@@ -379,6 +380,15 @@ class FailoverMux:
                 window = bridge
             elif last is not None:
                 window = [row for row in window if row[0] > last]
+                if (align_switch and not switching and not reset and self.history
+                        and not preview and last + 1 in gateway.cache):
+                    # An evicted published edge and a short run beyond a gap
+                    # can hide an exact next fragment on the selected source.
+                    # Release only that fragment, at the established cadence.
+                    if now < self.last_progress + self.history[-1].duration:
+                        return False
+                    window = [(last + 1, gateway.cache[last + 1][0])]
+                    same_cache_step = True
             if align_switch and self.history and aligned is None and last is not None:
                 # A short post-gap run can be invisible in Gateway.published().
                 # Distinguish that real hole from normal waiting at the live edge.
@@ -399,7 +409,7 @@ class FailoverMux:
                     if not window:
                         self.backup_blocker = "REPEATED_SOURCE_SEGMENT"
                         return False
-                if not cached_handoff:
+                if not (cached_handoff or same_cache_step):
                     committed = gateway.published()
                     if not committed or committed[-1][0] < window[-1][0]:
                         return False
@@ -409,8 +419,8 @@ class FailoverMux:
             if align_switch:
                 # The downloader may reset as soon as its lock is released.
                 # Protect the viewer's next sequence before that can happen.
-                if cached_handoff and not gateway.commit_verified_adaptive_next(
-                        epoch, records[-1][0], pace_recovery=cached_recovery):
+                if (cached_handoff or same_cache_step) and not gateway.commit_verified_adaptive_next(
+                        epoch, records[-1][0], pace_recovery=(cached_recovery or same_cache_step)):
                     return False
                 gateway.note_adaptive_cursor(epoch, records[-1][0])
         boundary = switching or reset
