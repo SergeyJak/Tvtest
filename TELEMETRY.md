@@ -141,3 +141,11 @@ frequency and stalls drop after deployment.
 Deploy after merging: pull latest changes and restart
 `iptv-gateway.service` and `iptv-admin.service`. It is not necessary to
 reinstall Caddy or reconfigure the remote M3U URL you've already saved.
+
+## Extra continuity probes
+
+- `cdn_probe_rotated / UNALIGNED_RESERVE_PROBE` means a free independent
+  source was opened for a continuity check once output stopped progressing
+  for at least 18 seconds or two segment durations, whichever is greater.
+  It is not a switch. The selected stream is retained until continuity is
+  verified, and the old unused reserve is only removed after admission.
