@@ -35,6 +35,12 @@ class AdaptivePool:
         if pair:
             tuning.unavailable[slot] = {"state": reason}
             self.registry._release_unused([pair])
+            _, worker = pair
+            # This applies to every pruning path (lost/unhealthy probes,
+            # reclaims and rotations). A stop signal doesn't end upstream I/O.
+            if (worker.gateway.stop.is_set() and not worker.finished.is_set()
+                    and worker not in tuning.adaptive_startup_draining):
+                tuning.adaptive_startup_draining.append(worker)
 
     def _options(self, tuning, now):
         reg = self.registry
@@ -259,7 +265,6 @@ class AdaptivePool:
             route = reg.routes.get(row["token"])
             if route is not None and reg._same_subscription(failed_manager, route[0]):
                 tuning.reserve_retry_after[row["slot"]] = now + RETRY_SECONDS
-        tuning.adaptive_startup_draining.append(worker)
         self._drop(tuning, slot, "STARTUP_NO_VIDEO_PROGRESS")
         tuning.adaptive_startup_rotations += 1
         tuning.adaptive_last_rotation_at = now
@@ -428,7 +433,7 @@ class AdaptivePool:
                      and not mux.has_aligned_reserve(worker)]
         if not unaligned:
             return
-        slot, reserve = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
+        slot, _ = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
         owner = tuning.manager
         availability = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
         for replacement, manager, cid in self._options(tuning, now):
@@ -437,7 +442,6 @@ class AdaptivePool:
                 # Admit independently first: if there is no capacity, retain
                 # the existing standby. Count any draining request in budget.
                 tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
-                tuning.adaptive_startup_draining.append(reserve)
                 tuning.adaptive_bad_since.pop(slot, None)
                 self._drop(tuning, slot, "UNALIGNED_RESERVE")
                 if owner.telemetry is not None:
