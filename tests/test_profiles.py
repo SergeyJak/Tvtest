@@ -1774,6 +1774,7 @@ class ThreeCabinetTests(unittest.TestCase):
     def test_adaptive_stall_probes_free_cdn_without_dropping_playing_worker(self):
         tokens, _ = self.adaptive_setup()
         owner = self.registry.resolve(tokens[1])[0]
+        owner.telemetry = Mock()
         mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="parents")
         primary, unrelated = (dict(candidates)[slot] for slot in (1, 2))
         tuning = next(tuning for tuning in self.registry.tunings.values() if tuning.mux is mux)
@@ -1789,10 +1790,24 @@ class ThreeCabinetTests(unittest.TestCase):
                     tuning.reserve_retry_after[slot] = now + 120
                     pool._drop(tuning, slot, "PROBE_LOST")
             tuning.adaptive_probe_until = now
+            unrelated.upstream_started_at = now
             pool.playlist(tuning, tokens[1], now)
             self.assertEqual(set(tuning.sources), {1, 2})
-            pool.playlist(tuning, tokens[1], now + 30)
+            pool.playlist(tuning, tokens[1], now + 17.9)
+            self.assertEqual(set(tuning.sources), {1, 2})
+            with patch.object(pool, "snapshot", return_value={
+                    "pool_slots": {"4": {"state": "CHANNEL_IN_USE"}}}):
+                pool.playlist(tuning, tokens[1], now + 18.05)
+                self.assertEqual(set(tuning.sources), {1, 2})
+                self.assertFalse(unrelated.gateway.stop.is_set())
+            pool.playlist(tuning, tokens[1], now + 18.1)
             self.assertEqual(set(tuning.sources), {1, 4})
+            pool.playlist(tuning, tokens[1], now + 18.1)
+            [probe] = [call for call in owner.telemetry.incident.call_args_list
+                       if call.args[1] == "cdn_probe_rotated"]
+            self.assertEqual(probe.args[2], "UNALIGNED_RESERVE_PROBE")
+            self.assertEqual(probe.kwargs["diagnostics"]["from_cabinet"], 2)
+            self.assertEqual(probe.kwargs["diagnostics"]["available_replacements"], [4])
             self.assertTrue(unrelated.gateway.stop.is_set())
             self.assertFalse(primary.gateway.stop.is_set())
             self.assertEqual(mux.next_sequence, before)
@@ -1801,7 +1816,7 @@ class ThreeCabinetTests(unittest.TestCase):
             with backup.gateway.lock:
                 anchor = mux.history[-1]
                 backup.gateway.cache[0] = (anchor.duration, anchor.content)
-            pool.playlist(tuning, tokens[1], now + 31)
+            pool.playlist(tuning, tokens[1], now + 19)
         self.assertIs(mux.source_stream, backup)
         self.assertEqual([x.content for x in mux.history if x.number >= before],
                          [f"continuation-{i}".encode() for i in range(1, 6)])

@@ -8,7 +8,7 @@ from __future__ import annotations
 import secrets
 import time
 
-from iptv_cdn_failover import FailoverMux, SESSION_IDLE_SECONDS
+from iptv_cdn_failover import FailoverMux, PUBLISH_STALL_SECONDS, SESSION_IDLE_SECONDS
 
 PROBE_LIMIT = 3
 STEADY_LIMIT = 2
@@ -413,7 +413,10 @@ class AdaptivePool:
         target = (mux.source_health[mux.source_slot]["target_seconds"]
                   if selected is not None and selected[1] is mux.source_stream
                   else max(targets, default=6))
-        wait = max(BAD_RESERVE_SECONDS, 2 * target)
+        # Score bad downloads separately; here the viewer's output has
+        # stopped. Start checking a spare slot as soon as the mux considers
+        # the timeline stalled, not after a second, longer reserve timeout.
+        wait = max(PUBLISH_STALL_SECONDS, 2 * target)
         if now - mux.last_progress < wait:
             return
         unaligned = [(slot, worker) for slot, (_, worker) in tuning.sources.items()
@@ -437,6 +440,13 @@ class AdaptivePool:
                 tuning.adaptive_startup_draining.append(reserve)
                 tuning.adaptive_bad_since.pop(slot, None)
                 self._drop(tuning, slot, "UNALIGNED_RESERVE")
+                if owner.telemetry is not None:
+                    owner.telemetry.incident(
+                        owner.telemetry_channel_id(mux.channel_id),
+                        "cdn_probe_rotated", "UNALIGNED_RESERVE_PROBE",
+                        diagnostics={"from_cabinet": slot, "available_replacements": [replacement],
+                                     "publish_age_seconds": round(now - mux.last_progress, 1),
+                                     "threshold_seconds": round(wait, 1)})
                 return
 
     def playlist(self, tuning, token, now):

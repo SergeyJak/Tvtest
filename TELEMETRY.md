@@ -109,6 +109,11 @@ on startup. All timestamps in the export are UTC.
   limit and occupying channels at the time of refusal. A manifest startup
   timeout also records the candidates when Multi-CDN is active. Repeated polls
   with the same blocked selection and eligibility produce one decision entry.
+- `cdn_probe_rotated / UNALIGNED_RESERVE_PROBE` means a free independent
+  source was opened for a continuity check once output stopped progressing
+  for at least 18 seconds or two segment durations, whichever is greater.
+  It is not a switch. The selected stream is retained until continuity is
+  verified, and the old unused reserve is only removed after admission.
 
 **Очистить журнал** shows a destructive confirmation dialog, then deletes
 *all stored incidents* (not only the selected period) from the on-VPS SQLite

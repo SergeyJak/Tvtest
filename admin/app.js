@@ -1094,7 +1094,7 @@
   }
   const incidentLabels = {
     cdn_decision:["Выбор CDN", "neutral"],
-    cdn_probe_rotated:["Замена источника при запуске", "neutral"],
+    cdn_probe_rotated:["Замена проверяемого источника", "neutral"],
     stream_stalled:["Зависание", "danger"], stream_recovered:["Восстановление", "success"],
     upstream_error:["Ошибка источника", "danger"], client_error:["Ошибка клиента", "warning"],
     startup_timeout:["Таймаут запуска", "warning"], segment_slow:["Медленный сегмент", "warning"]
