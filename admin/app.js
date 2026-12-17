@@ -264,6 +264,13 @@
   $("preview-video")?.addEventListener("waiting", () => text("preview-status", "Ожидание видеосегментов…"));
   $("preview-video")?.addEventListener("error", () => { if (previewActive) previewFailed("Не удалось воспроизвести поток в браузере."); });
   window.addEventListener?.("pagehide", closePreview);
+  function playlistAge(session) {
+    const age = session.last_playlist_progress_seconds;
+    return typeof age === "number" && Number.isFinite(age) && age >= 0 ? age : null;
+  }
+  function isOutputDelayed(session) {
+    return (playlistAge(session) ?? 0) >= 18;
+  }
   function renderMultiCdn(data) {
     updatePreviewDetails(data);
     const card = $("cdn-pilot-panel");
@@ -278,14 +285,32 @@
       return (devices.length ? devices : [null]).map(device => ({session, device}));
     });
     const exact = items.length > 0 && items.every(item => item.device?.identified);
+    const measuredCount = sessions.filter(session => playlistAge(session) !== null).length;
+    const delayedCount = sessions.filter(isOutputDelayed).length;
+    text("overview-viewers", data.gateway_online ? n(items.length) : "—");
+    text("overview-viewers-note", !data.gateway_online ? "Нет данных о просмотрах" :
+      !items.length ? "Нет активных просмотров" : exact ? "Устройства определены" : "Количество оценочное");
+    text("overview-delayed", data.gateway_online && (!sessions.length || measuredCount) ?
+      n(delayedCount) : "—");
+    text("overview-delayed-note", !data.gateway_online ? "Нет данных от шлюза" :
+      sessions.length && !measuredCount ? "Нет замеров плейлиста" :
+      "Плейлист без обновления ≥ 18 с" + (measuredCount < sessions.length ? " · Не все измерены" : ""));
+    $("overview-alert").classList.toggle("overview-alert-active", delayedCount > 0);
+    $("viewer-columns").hidden = !items.length;
     text("cdn-viewer-count", !data.gateway_online ? "Нет данных" :
       "Телевизоров" + (exact ? "" : " (оценка)") + " · " + n(items.length));
     text("viewer-summary", !data.gateway_online ? "Шлюз недоступен" :
       "CDN-кабинетов: " + n(names.size) + " · Входящих потоков: " +
       n(data.active_streams) + (data.max_streams != null ? " / " + n(data.max_streams) : ""));
     if (!items.length) {
-      target.append(element("div", "empty-state", data.gateway_online ?
-        "Нет активных HLS-сессий Multi-CDN." : "Текущие просмотры неизвестны."));
+      const empty = element("div", "overview-empty");
+      const icon = element("span", "overview-empty-icon" + (data.gateway_online ? " is-idle" : ""),
+        data.gateway_online ? "" : "!");
+      icon.setAttribute("aria-hidden", "true");
+      empty.append(icon, element("strong", "", data.gateway_online ? "Сейчас никто не смотрит" : "Текущие просмотры неизвестны"),
+        element("span", "", data.gateway_online ? "Когда начнётся просмотр, здесь появятся канал и источник." :
+          "Нет связи со шлюзом. Попробуй обновить данные."));
+      target.append(empty);
       return;
     }
     const totals = new Map(), counters = new Map();
@@ -304,22 +329,27 @@
       row.dataset.channel = session.channel_id || "";
       const selected = session.selected_cabinet;
       const source = (session.sources || []).find(item => item.cabinet === selected);
-      row.append(element("span", "viewer-name", device?.name || fallback),
-        element("strong", "", session.channel),
-        element("span", "cdn-source-note", "Кабинет · " + cabin),
-        element("span", "cdn-source-note", selected ?
-          "CDN · " + (names.get(selected) || "Кабинет " + selected) : "CDN · Прогрев"));
-      const health = source?.fresh === true ? "В эфире" :
-        source?.ready ? "Проверка источника" : "Буферизация";
-      const facts = element("div", "viewer-facts");
-      facts.append(element("span", "stream-state " + (source?.fresh === true ? "" : "warn"), health));
-      if (source?.buffer_seconds != null)
-        facts.append(element("span", "cdn-source-note", "Буфер CDN " + duration(source.buffer_seconds)));
-      if (source?.errors != null)
-        facts.append(element("span", "cdn-source-note", "Ошибок CDN: " + n(source.errors)));
-      row.append(facts);
+      const age = playlistAge(session);
+      const delayed = isOutputDelayed(session);
+      tile.dataset.delayed = String(delayed);
+      const identity = element("span", "viewer-cell");
+      identity.append(element("span", "viewer-name", device?.name || fallback),
+        element("span", "cdn-source-note", "Кабинет · " + cabin));
       if (device && !device.identified)
-        row.append(element("span", "cdn-source-note", "Устройство определено приблизительно"));
+        identity.append(element("span", "cdn-source-note", "Устройство определено приблизительно"));
+      const channel = element("strong", "viewer-channel", session.channel);
+      const facts = element("span", "viewer-cell viewer-facts");
+      const health = delayed ? "Плейлист не меняется" : age !== null ?
+        "Плейлист обновляется" : selected ? "Нет замера" : "Прогрев";
+      facts.append(element("span", "overview-feed-state" + (delayed ? " is-delayed" :
+        age !== null ? " is-active" : ""), health));
+      if (age !== null)
+        facts.append(element("span", "cdn-source-note", "Последнее обновление: " + duration(age) + " назад"));
+      const sourceCell = element("span", "viewer-cell viewer-source", selected ?
+        (names.get(selected) || "Кабинет " + selected) : "Не выбран");
+      if (source?.buffer_seconds != null)
+        sourceCell.append(element("span", "cdn-source-note", "Буфер источника: " + duration(source.buffer_seconds)));
+      row.append(identity, channel, facts, sourceCell);
       tile.append(row);
       const actions = element("div", "viewer-actions");
       const previewId = device ? device.preview_id : session.preview_id;
@@ -602,12 +632,22 @@
       online ? "Сервер работает" : "Нет связи со шлюзом");
     $("side-dot").classList.toggle("off", !online);
     badge("overall-status", data.connection_lost ? "● Нет связи с админкой" :
-      online ? "● Система работает" : "● Шлюз недоступен", !online);
+      online ? "● Шлюз на связи" : "● Шлюз недоступен", !online);
     badge("system-badge", online ? "● На связи" : "● Нет связи", !online);
     text("metric-channels", n(data.channels));
     text("metric-streams", n(data.upstream_requests_active));
     text("metric-queue", n(data.upstream_requests_waiting));
     text("metric-capacity", data.upstream_request_limit != null ? " / " + n(data.upstream_request_limit) : "");
+    const inputLimit = data.max_streams, inputActive = data.active_streams;
+    const inputKnown = online && Number.isFinite(inputLimit) && inputLimit > 0 &&
+      Number.isFinite(inputActive) && inputActive >= 0;
+    text("overview-input-load", inputKnown ? n(inputActive) + " / " + n(inputLimit) : "—");
+    const inputMeter = $("overview-input-meter");
+    inputMeter.hidden = !inputKnown;
+    if (inputKnown) {
+      inputMeter.max = inputLimit;
+      inputMeter.value = Math.min(inputActive, inputLimit);
+    }
     const percent = pct(data.epg.covered, data.channels);
     text("metric-coverage", percent === null ? "—" : percent.toLocaleString("ru-RU") + "%");
     text("metric-coverage-sub", percent === null ? "Идёт проверка EPG" : n(data.epg.covered) + " каналов с программой");
@@ -616,8 +656,8 @@
     text("legend-covered", n(data.epg.covered));
     text("legend-missing", data.epg.covered === null ? "—" : n(Math.max(0, data.channels - data.epg.covered)));
     $("coverage-circle").style.background = percent === null
-      ? "conic-gradient(#34465a 0% 100%)"
-      : "conic-gradient(#73e7d0 0% " + percent + "%, #34465a " + percent + "% 100%)";
+      ? "conic-gradient(#ded7c9 0% 100%)"
+      : "conic-gradient(#5c815e 0% " + percent + "%, #ded7c9 " + percent + "% 100%)";
     text("status-gateway", online ? "Работает" : "Недоступен");
     text("status-limit", n(data.subscription_stream_limit ?? data.upstream_request_limit));
     text("status-delay", data.delay_seconds === null ? "—" : n(data.delay_seconds) + " с");
@@ -653,8 +693,8 @@
   function renderStreams(data) {
     const list = $("streams-list");
     list.replaceChildren();
-    $("streams-live").hidden = !data.gateway_online;
     const streams = data.streams;
+    $("streams-live").hidden = !data.gateway_online || !streams.length;
     if (!data.gateway_online) {
       list.append(element("div", "empty-state", "Нет данных о текущих потоках."));
       return;

@@ -62,21 +62,31 @@
       <div class="content">
         <p id="connection-error" class="connection-error" role="alert" hidden></p>
         <section class="view" id="view-overview">
-          <div class="view-heading"><div><div class="eyebrow">СИСТЕМА МОНИТОРИНГА</div><h1>Обзор сервера<span class="accent">.</span></h1><p>Работа IPTV, подключённые трансляции и состояние телепрограммы.</p></div><span class="status-pill" id="overall-status">Проверка…</span></div>
+          <header class="overview-heading">
+            <div><p class="overview-kicker">HEYSMART TV / МОНИТОРИНГ</p><h1>Прямой эфир</h1>
+              <p class="overview-intro">Кто смотрит и где поток требует внимания</p></div>
+            <span class="status-pill" id="overall-status">Проверка…</span>
+          </header>
 
-          <div class="metrics">
-            <article class="metric"><div class="metric-top">Каналы <span>▤</span></div><div class="metric-number" id="metric-channels">—</div><div class="metric-caption">В текущем плейлисте</div></article>
-            <article class="metric"><div class="metric-top">Запросы к Edem <span>◉</span></div><div class="metric-number"><span id="metric-streams">—</span><span class="metric-suffix" id="metric-capacity"></span></div><div class="metric-caption">В очереди: <span id="metric-queue">—</span></div></article>
-            <article class="metric"><div class="metric-top">EPG покрытие <span>▦</span></div><div class="metric-number" id="metric-coverage">—</div><div class="metric-caption" id="metric-coverage-sub">Получаем телепрограмму</div></article>
-            <article class="metric"><div class="metric-top">Телепрограмма <span>≋</span></div><div class="metric-number" id="metric-programmes">—</div><div class="metric-caption">Передач в XMLTV</div></article>
+          <div class="overview-strip" aria-label="Сводка эфира">
+            <div class="overview-stat"><span>Сейчас смотрят</span><strong id="overview-viewers">—</strong><small id="overview-viewers-note">Ожидаем данные</small></div>
+            <button type="button" class="overview-stat overview-alert" id="overview-alert" data-go="incidents">
+              <span>Задержка выдачи <span aria-hidden="true">↗</span></span><strong id="overview-delayed">—</strong><small id="overview-delayed-note">Плейлист без обновления ≥ 18 с</small></button>
+            <div class="overview-stat overview-capacity"><span>Входящие потоки</span><strong id="overview-input-load">—</strong>
+              <progress id="overview-input-meter" aria-label="Занятость входящих потоков" max="1" value="0" hidden></progress>
+              <small>HTTP: <span id="metric-streams">—</span><span id="metric-capacity"></span> · В очереди: <span id="metric-queue">—</span></small></div>
           </div>
 
-          <article class="panel cdn-panel" id="cdn-pilot-panel" hidden>
-            <div class="panel-heading"><h2>Сейчас смотрят</h2><span class="resource-refresh" id="cdn-viewer-count"></span></div>
-            <div id="viewer-summary" class="cdn-source-note"></div>
+          <article class="panel cdn-panel overview-viewers" id="cdn-pilot-panel" hidden>
+            <div class="panel-heading"><div><h2>Сейчас смотрят</h2><p id="viewer-summary" class="cdn-source-note"></p></div><span class="resource-refresh" id="cdn-viewer-count"></span></div>
+            <div class="viewer-column-head" id="viewer-columns" hidden aria-hidden="true">
+              <span>Устройство</span><span>Канал</span><span>Выдача шлюза</span><span>Источник и действия</span>
+            </div>
             <div class="cdn-sources" id="cdn-sources"></div>
+            <p class="overview-ledger-note">Статус по плейлисту шлюза, не по картинке на телевизоре.</p>
           </article>
 
+          <p class="overview-kicker overview-diagnostics-label">ДИАГНОСТИКА</p>
           <div class="dashboard-grid">
             <article class="panel panel-main">
               <div class="panel-heading"><div><div class="eyebrow">LIVE MONITOR</div><h2>Потоки источников</h2></div><span class="live-label" id="streams-live" hidden><span class="live-dot"></span> LIVE</span></div>
@@ -111,6 +121,12 @@
               <div class="resource-foot"><span>RAM админки: <strong id="service-admin-ram">—</strong></span><span>CPU админки: <strong id="service-admin-cpu">—</strong></span></div>
               <div class="resource-cabins" id="service-cabins" aria-label="Использование кабинетов"></div>
             </article>
+          </div>
+
+          <div class="overview-footnotes" aria-label="Каталог и телепрограмма">
+            <article class="metric"><div class="metric-top">Каналы <span>▤</span></div><div class="metric-number" id="metric-channels">—</div><div class="metric-caption">В текущем плейлисте</div></article>
+            <article class="metric"><div class="metric-top">EPG покрытие <span>▦</span></div><div class="metric-number" id="metric-coverage">—</div><div class="metric-caption" id="metric-coverage-sub">Получаем телепрограмму</div></article>
+            <article class="metric"><div class="metric-top">Телепрограмма <span>≋</span></div><div class="metric-number" id="metric-programmes">—</div><div class="metric-caption">Передач в XMLTV</div></article>
           </div>
         </section>
 
