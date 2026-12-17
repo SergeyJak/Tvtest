@@ -1771,6 +1771,147 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertEqual(appended, [(200, f"after-{n}") for n in range(1, 6)])
         self.assertEqual(self.fetch_tv_url(self.base + old_segment), (200, old_video))
 
+    def test_adaptive_warms_independent_aligned_reserve_before_output_stalls(self):
+        tokens, _ = self.adaptive_setup()
+        owner = self.registry.resolve(tokens[1])[0]
+        owner.telemetry = Mock()
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="viewer")
+        primary, unrelated = (dict(candidates)[slot] for slot in (1, 2))
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        pool = self.registry.adaptive_pool
+        t = time.monotonic()
+        self.fill_cache(primary, "primary")
+        self.fill_cache(unrelated, "unrelated")
+        unrelated.upstream_started_at = t - 60
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        before = mux.next_sequence
+        with self.registry.lock:
+            for slot in set(tuning.sources) - {1, 2}:
+                worker = tuning.sources[slot][1]
+                tuning.reserve_retry_after[slot] = t + 120
+                pool._drop(tuning, slot, "PROBE_LOST")
+                self.assertTrue(worker.finished.wait(timeout=2))
+            tuning.adaptive_probe_until = t
+
+            def poll(offset):
+                # The primary still publishes on time; only its reserve is wrong.
+                mux.last_progress = t + offset
+                return pool.playlist(tuning, tokens[1], t + offset)
+
+            poll(0)
+            poll(24)
+            self.assertEqual(set(tuning.sources), {1, 2})
+            with patch.object(pool, "snapshot", return_value={
+                    "pool_slots": {"4": {"state": "CHANNEL_IN_USE"}}}) as capacity:
+                poll(25.1)
+                poll(26)
+                poll(29)
+                self.assertEqual(capacity.call_count, 1)
+            self.assertEqual(set(tuning.sources), {1, 2})
+            self.assertFalse(unrelated.gateway.stop.is_set())
+            poll(31)
+            self.assertEqual(set(tuning.sources), {1, 4})
+            self.assertIs(mux.source_stream, primary)
+            self.assertEqual(mux.next_sequence, before)
+            [probe] = [call for call in owner.telemetry.incident.call_args_list
+                       if call.args[1] == "cdn_probe_rotated"]
+            self.assertEqual(probe.args[2], "WARM_RESERVE_PROBE")
+            warmed = tuning.sources[4][1]
+            self.fill_cache(warmed, "exact-next")
+            anchor = mux.history[-1]
+            with warmed.gateway.lock:
+                warmed.gateway.cache[0] = (anchor.duration, anchor.content)
+            poll(32)
+            self.assertTrue(mux.has_aligned_reserve(warmed))
+            self.assertIs(mux.source_stream, primary)
+            primary.gateway.last_progress = primary.gateway.last_segment_download = time.time() - 70
+            mux.last_progress = t + 32
+            pool.playlist(tuning, tokens[1], t + 55)
+        self.assertIs(mux.source_stream, warmed)
+        self.assertEqual([x.content for x in mux.history if x.number >= before],
+                         [f"exact-next-{i}".encode() for i in range(1, 6)])
+
+    def test_warm_reserve_keeps_sync_at_live_edge_before_next_fragment_exists(self):
+        tokens, _ = self.adaptive_setup()
+        owner = self.registry.resolve(tokens[1])[0]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="viewer")
+        primary, reserve = (dict(candidates)[slot] for slot in (1, 2))
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        pool = self.registry.adaptive_pool
+        t = time.monotonic()
+        for worker in (primary, reserve):
+            self.fill_cache(worker, "synced")
+            worker.upstream_started_at = t - 60
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        with self.registry.lock:
+            for slot in set(tuning.sources) - {1, 2}:
+                worker = tuning.sources[slot][1]
+                tuning.reserve_retry_after[slot] = t + 120
+                pool._drop(tuning, slot, "PROBE_LOST")
+                self.assertTrue(worker.finished.wait(timeout=2))
+            tuning.adaptive_probe_until = t
+            for i in range(1, 17):
+                seq = 5 + i
+                # Sample the second half immediately after primary arrival:
+                # matching reserve payload arrives slightly later in the cycle.
+                for worker, latest in ((primary, seq), (reserve, seq if i <= 8 else seq - 1)):
+                    with worker.gateway.lock:
+                        worker.gateway.cache[latest] = (6., f"synced-{latest}".encode())
+                        worker.gateway.latest = latest
+                with patch("iptv_gateway.time.monotonic", return_value=t + 6.1 * i):
+                    pool.playlist(tuning, tokens[1], t + 6.1 * i)
+                    self.assertEqual(mux.history[-1].content, f"synced-{seq}".encode())
+                    self.assertFalse(mux.has_aligned_reserve(reserve))
+                    self.assertEqual(set(tuning.sources), {1, 2})
+            self.assertFalse(reserve.gateway.stop.is_set())
+            before = mux.next_sequence
+            with reserve.gateway.lock:
+                for seq in range(21, 25):
+                    reserve.gateway.cache[seq] = (6., f"synced-{seq}".encode())
+                reserve.gateway.latest = 24
+            primary.gateway.last_progress = primary.gateway.last_segment_download = time.time() - 70
+            with patch("iptv_gateway.time.monotonic", return_value=t + 120):
+                pool.playlist(tuning, tokens[1], t + 120)
+            self.assertIs(mux.source_stream, reserve)
+            self.assertEqual(mux.segment_record(before).content, b"synced-22")
+
+    def test_warm_reserve_leaves_a_second_viewers_playing_source_alone(self):
+        tokens, _ = self.adaptive_setup()
+        owner = self.registry.resolve(tokens[1])[0]
+        other_owner = self.registry.resolve(tokens[4])[0]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="first")
+        primary, unrelated = (dict(candidates)[slot] for slot in (1, 2))
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        pool = self.registry.adaptive_pool
+        t = time.monotonic()
+        self.fill_cache(primary, "first")
+        self.fill_cache(unrelated, "unrelated")
+        unrelated.upstream_started_at = t - 60
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        other, workers = self.registry.failover_for(tokens[4], other_owner.order[0], player="second")
+        second = dict(workers)[4]
+        self.fill_cache(second, "second")
+        second_manifest = other.playlist(tokens[4], [(4, second)], now=t, align_switch=True)
+        self.assertIsNotNone(second_manifest)
+
+        with self.registry.lock:
+            for slot in set(tuning.sources) - {1, 2}:
+                worker = tuning.sources[slot][1]
+                tuning.reserve_retry_after[slot] = t + 120
+                pool._drop(tuning, slot, "PROBE_LOST")
+                self.assertTrue(worker.finished.wait(timeout=2))
+            tuning.adaptive_probe_until = t
+            for offset in range(0, 51, 5):
+                mux.last_progress = t + offset
+                pool.playlist(tuning, tokens[1], t + offset)
+                self.assertEqual(other.playlist(tokens[4], [(4, second)], now=t + offset,
+                                                align_switch=True), second_manifest)
+        self.assertEqual(set(tuning.sources), {1, 2})
+        self.assertIs(mux.source_stream, primary)
+        self.assertIs(other.source_stream, second)
+        self.assertFalse(unrelated.gateway.stop.is_set())
+        self.assertFalse(second.gateway.stop.is_set())
+
     def test_adaptive_lost_probe_counts_until_its_upstream_request_finishes(self):
         tokens, _ = self.adaptive_setup()
         owner = self.registry.resolve(tokens[1])[0]
@@ -1823,6 +1964,7 @@ class ThreeCabinetTests(unittest.TestCase):
                     # after capacity is free, not the real thread's drain.
                     self.assertTrue(removed.finished.wait(timeout=2))
             tuning.adaptive_probe_until = now
+            tuning.adaptive_warm_probe_after = now + 120  # Does not delay outage recovery.
             unrelated.upstream_started_at = now
             pool.playlist(tuning, tokens[1], now)
             self.assertEqual(set(tuning.sources), {1, 2})

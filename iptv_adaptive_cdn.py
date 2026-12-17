@@ -16,6 +16,7 @@ PROBE_SECONDS = 12.0
 STARTUP_NO_PROGRESS_SECONDS = 10.0
 BAD_RESERVE_SECONDS = 25.0
 RETRY_SECONDS = 120.0
+WARM_CAPACITY_RETRY_SECONDS = 5.0
 
 
 class AdaptivePool:
@@ -405,13 +406,12 @@ class AdaptivePool:
         """Replace an unused incompatible reserve, not the selected timeline."""
         mux = tuning.mux
         reg = self.registry
-        if (mux.backup_blocker not in ("UNVERIFIED_CDN_BOUNDARY", "UNVERIFIED_SOURCE_GAP",
-                                      "REPEATED_SOURCE_SEGMENT")
-                or tuning.adaptive_probe_until is None or now < tuning.adaptive_probe_until
+        if (tuning.adaptive_probe_until is None or now < tuning.adaptive_probe_until
                 or len(tuning.sources) != STEADY_LIMIT
                 or self._startup_limit(tuning, PROBE_LIMIT) <= len(tuning.sources)
                 or any(other.adaptive_waiting and not other.sources
                        for other in reg.tunings.values() if other is not tuning)):
+            tuning.adaptive_unaligned_reserve = None
             return
         selected = tuning.sources.get(mux.source_slot)
         targets = [health["target_seconds"] for health in mux.source_health.values()]
@@ -422,7 +422,15 @@ class AdaptivePool:
         # stopped. Start checking a spare slot as soon as the mux considers
         # the timeline stalled, not after a second, longer reserve timeout.
         wait = max(PUBLISH_STALL_SECONDS, 2 * target)
-        if now - mux.last_progress < wait:
+        age = now - mux.last_progress
+        stalled = (age >= wait and mux.backup_blocker in (
+            "UNVERIFIED_CDN_BOUNDARY", "UNVERIFIED_SOURCE_GAP", "REPEATED_SOURCE_SEGMENT"))
+        warm = (not stalled and mux.last_progress > 0
+                and 0 <= age < min(wait, max(6, 1.5 * target))
+                and selected is not None and selected[1] is mux.source_stream
+                and mux.source_health[mux.source_slot]["fresh"])
+        if not (stalled or warm):
+            tuning.adaptive_unaligned_reserve = None
             return
         unaligned = [(slot, worker) for slot, (_, worker) in tuning.sources.items()
                      if worker is not mux.source_stream and worker.standby
@@ -430,10 +438,27 @@ class AdaptivePool:
                      and worker.upstream_started_at is not None
                      and now - worker.upstream_started_at >= wait
                      and FailoverMux._health(worker)["stable"]
-                     and not mux.has_aligned_reserve(worker)]
+                     and (warm or not mux.has_aligned_reserve(worker))]
         if not unaligned:
+            tuning.adaptive_unaligned_reserve = None
             return
-        slot, _ = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
+        slot, worker = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
+        threshold = wait
+        if warm:
+            # Retain advancing overlap from a normally lagging reserve.
+            # Seeing the same stale match repeatedly must not hold it forever.
+            threshold = max(BAD_RESERVE_SECONDS, wait)
+            overlap = mux.reserve_recent_overlap(worker)
+            previous = tuning.adaptive_unaligned_reserve
+            if (previous is None or previous[0] is not worker
+                    or (overlap is not None and (previous[2] is None or overlap > previous[2]))):
+                tuning.adaptive_unaligned_reserve = (worker, now, overlap)
+                return
+            if now - previous[1] < threshold or now < tuning.adaptive_warm_probe_after:
+                return
+            # Failed capacity checks still do work under the registry lock.
+            # Rate-limit the background path only, never outage recovery.
+            tuning.adaptive_warm_probe_after = now + WARM_CAPACITY_RETRY_SECONDS
         owner = tuning.manager
         availability = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
         for replacement, manager, cid in self._options(tuning, now):
@@ -441,16 +466,26 @@ class AdaptivePool:
                     and self._open(tuning, replacement, manager, cid)):
                 # Admit independently first: if there is no capacity, retain
                 # the existing standby. Count any draining request in budget.
+                if warm:
+                    observed = mux.reserve_recent_overlap(worker)
+                    if observed is not None and (previous[2] is None or observed > previous[2]):
+                        # The downloader can catch up while we admit a replacement.
+                        self._drop(tuning, replacement, "PROBE_LOST")
+                        tuning.adaptive_unaligned_reserve = (worker, now, observed)
+                        return
                 tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
                 tuning.adaptive_bad_since.pop(slot, None)
                 self._drop(tuning, slot, "UNALIGNED_RESERVE")
+                tuning.adaptive_unaligned_reserve = None
+                if warm:
+                    tuning.adaptive_warm_probe_after = now + RETRY_SECONDS
                 if owner.telemetry is not None:
                     owner.telemetry.incident(
                         owner.telemetry_channel_id(mux.channel_id),
-                        "cdn_probe_rotated", "UNALIGNED_RESERVE_PROBE",
+                        "cdn_probe_rotated", "WARM_RESERVE_PROBE" if warm else "UNALIGNED_RESERVE_PROBE",
                         diagnostics={"from_cabinet": slot, "available_replacements": [replacement],
-                                     "publish_age_seconds": round(now - mux.last_progress, 1),
-                                     "threshold_seconds": round(wait, 1)})
+                                     "publish_age_seconds": round(age, 1),
+                                     "threshold_seconds": round(threshold, 1)})
                 return
 
     def playlist(self, tuning, token, now):
