@@ -16,6 +16,7 @@ PROBE_SECONDS = 12.0
 STARTUP_NO_PROGRESS_SECONDS = 10.0
 BAD_RESERVE_SECONDS = 25.0
 RETRY_SECONDS = 120.0
+WARM_CAPACITY_RETRY_SECONDS = 5.0
 
 
 class AdaptivePool:
@@ -426,7 +427,6 @@ class AdaptivePool:
             "UNVERIFIED_CDN_BOUNDARY", "UNVERIFIED_SOURCE_GAP", "REPEATED_SOURCE_SEGMENT"))
         warm = (not stalled and mux.last_progress > 0
                 and 0 <= age < min(wait, max(6, 1.5 * target))
-                and now >= tuning.adaptive_warm_probe_after
                 and selected is not None and selected[1] is mux.source_stream
                 and mux.source_health[mux.source_slot]["fresh"])
         if not (stalled or warm):
@@ -438,7 +438,8 @@ class AdaptivePool:
                      and worker.upstream_started_at is not None
                      and now - worker.upstream_started_at >= wait
                      and FailoverMux._health(worker)["stable"]
-                     and not mux.has_aligned_reserve(worker)]
+                     and not (mux.reserve_matches_published_edge(worker) if warm
+                              else mux.has_aligned_reserve(worker))]
         if not unaligned:
             tuning.adaptive_unaligned_reserve = None
             return
@@ -452,8 +453,11 @@ class AdaptivePool:
             if previous is None or previous[0] is not worker:
                 tuning.adaptive_unaligned_reserve = (worker, now)
                 return
-            if now - previous[1] < threshold:
+            if now - previous[1] < threshold or now < tuning.adaptive_warm_probe_after:
                 return
+            # Failed capacity checks still do work under the registry lock.
+            # Rate-limit the background path only, never outage recovery.
+            tuning.adaptive_warm_probe_after = now + WARM_CAPACITY_RETRY_SECONDS
         owner = tuning.manager
         availability = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
         for replacement, manager, cid in self._options(tuning, now):
@@ -461,6 +465,12 @@ class AdaptivePool:
                     and self._open(tuning, replacement, manager, cid)):
                 # Admit independently first: if there is no capacity, retain
                 # the existing standby. Count any draining request in budget.
+                if warm and mux.reserve_matches_published_edge(worker):
+                    # Its downloader can catch up while we admit the new probe.
+                    # Retain the proven reserve and account for the unused probe's drain.
+                    self._drop(tuning, replacement, "PROBE_LOST")
+                    tuning.adaptive_unaligned_reserve = None
+                    return
                 tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
                 tuning.adaptive_bad_since.pop(slot, None)
                 self._drop(tuning, slot, "UNALIGNED_RESERVE")

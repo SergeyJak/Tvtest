@@ -1802,11 +1802,14 @@ class ThreeCabinetTests(unittest.TestCase):
             poll(24)
             self.assertEqual(set(tuning.sources), {1, 2})
             with patch.object(pool, "snapshot", return_value={
-                    "pool_slots": {"4": {"state": "CHANNEL_IN_USE"}}}):
+                    "pool_slots": {"4": {"state": "CHANNEL_IN_USE"}}}) as capacity:
                 poll(25.1)
+                poll(26)
+                poll(29)
+                self.assertEqual(capacity.call_count, 1)
             self.assertEqual(set(tuning.sources), {1, 2})
             self.assertFalse(unrelated.gateway.stop.is_set())
-            poll(26)
+            poll(31)
             self.assertEqual(set(tuning.sources), {1, 4})
             self.assertIs(mux.source_stream, primary)
             self.assertEqual(mux.next_sequence, before)
@@ -1818,15 +1821,47 @@ class ThreeCabinetTests(unittest.TestCase):
             anchor = mux.history[-1]
             with warmed.gateway.lock:
                 warmed.gateway.cache[0] = (anchor.duration, anchor.content)
-            poll(27)
+            poll(32)
             self.assertTrue(mux.has_aligned_reserve(warmed))
             self.assertIs(mux.source_stream, primary)
             primary.gateway.last_progress = primary.gateway.last_segment_download = time.time() - 70
-            mux.last_progress = t + 27
-            pool.playlist(tuning, tokens[1], t + 50)
+            mux.last_progress = t + 32
+            pool.playlist(tuning, tokens[1], t + 55)
         self.assertIs(mux.source_stream, warmed)
         self.assertEqual([x.content for x in mux.history if x.number >= before],
                          [f"exact-next-{i}".encode() for i in range(1, 6)])
+
+    def test_warm_reserve_keeps_sync_at_live_edge_before_next_fragment_exists(self):
+        tokens, _ = self.adaptive_setup()
+        owner = self.registry.resolve(tokens[1])[0]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="viewer")
+        primary, reserve = (dict(candidates)[slot] for slot in (1, 2))
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        pool = self.registry.adaptive_pool
+        t = time.monotonic()
+        for worker in (primary, reserve):
+            self.fill_cache(worker, "synced")
+            worker.upstream_started_at = t - 60
+        mux.playlist(tokens[1], [(1, primary)], now=t, align_switch=True)
+        with self.registry.lock:
+            for slot in set(tuning.sources) - {1, 2}:
+                worker = tuning.sources[slot][1]
+                tuning.reserve_retry_after[slot] = t + 120
+                pool._drop(tuning, slot, "PROBE_LOST")
+                self.assertTrue(worker.finished.wait(timeout=2))
+            tuning.adaptive_probe_until = t
+            for i in range(1, 9):
+                seq = 5 + i
+                for worker in (primary, reserve):
+                    with worker.gateway.lock:
+                        worker.gateway.cache[seq] = (6., f"synced-{seq}".encode())
+                        worker.gateway.latest = seq
+                with patch("iptv_gateway.time.monotonic", return_value=t + 6.1 * i):
+                    pool.playlist(tuning, tokens[1], t + 6.1 * i)
+                    self.assertEqual(mux.history[-1].content, f"synced-{seq}".encode())
+                    self.assertFalse(mux.has_aligned_reserve(reserve))
+                    self.assertEqual(set(tuning.sources), {1, 2})
+            self.assertFalse(reserve.gateway.stop.is_set())
 
     def test_warm_reserve_leaves_a_second_viewers_playing_source_alone(self):
         tokens, _ = self.adaptive_setup()
@@ -1917,6 +1952,7 @@ class ThreeCabinetTests(unittest.TestCase):
                     # after capacity is free, not the real thread's drain.
                     self.assertTrue(removed.finished.wait(timeout=2))
             tuning.adaptive_probe_until = now
+            tuning.adaptive_warm_probe_after = now + 120  # Does not delay outage recovery.
             unrelated.upstream_started_at = now
             pool.playlist(tuning, tokens[1], now)
             self.assertEqual(set(tuning.sources), {1, 2})

@@ -300,6 +300,18 @@ class FailoverMux:
         self.last_progress = now
         return True
 
+    def reserve_matches_published_edge(self, stream) -> bool:
+        """Observe alignment without requiring a not-yet-produced next segment."""
+        gateway = stream.gateway
+        with self.lock, gateway.lock:
+            if not self.history or stream is self.source_stream:
+                return False
+            anchor = self.history[-1]
+            return sum(
+                1 for duration, payload in gateway.cache.values()
+                if abs(duration - anchor.duration) <= 0.05 and payload == anchor.content
+            ) == 1
+
     def has_aligned_reserve(self, stream) -> bool:
         """Check whether a standby can continue now, without publishing to the TV."""
         gateway = stream.gateway
