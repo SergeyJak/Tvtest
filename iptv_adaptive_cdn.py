@@ -438,20 +438,21 @@ class AdaptivePool:
                      and worker.upstream_started_at is not None
                      and now - worker.upstream_started_at >= wait
                      and FailoverMux._health(worker)["stable"]
-                     and not (mux.reserve_matches_published_edge(worker) if warm
-                              else mux.has_aligned_reserve(worker))]
+                     and (warm or not mux.has_aligned_reserve(worker))]
         if not unaligned:
             tuning.adaptive_unaligned_reserve = None
             return
         slot, worker = min(unaligned, key=lambda item: self._quality(*item, mux.home_slot))
         threshold = wait
         if warm:
-            # At the live edge a good reserve can briefly lack the next fragment.
-            # Only replace one that cannot bridge for a sustained interval.
+            # Retain advancing overlap from a normally lagging reserve.
+            # Seeing the same stale match repeatedly must not hold it forever.
             threshold = max(BAD_RESERVE_SECONDS, wait)
+            overlap = mux.reserve_recent_overlap(worker)
             previous = tuning.adaptive_unaligned_reserve
-            if previous is None or previous[0] is not worker:
-                tuning.adaptive_unaligned_reserve = (worker, now)
+            if (previous is None or previous[0] is not worker
+                    or (overlap is not None and (previous[2] is None or overlap > previous[2]))):
+                tuning.adaptive_unaligned_reserve = (worker, now, overlap)
                 return
             if now - previous[1] < threshold or now < tuning.adaptive_warm_probe_after:
                 return
@@ -465,12 +466,13 @@ class AdaptivePool:
                     and self._open(tuning, replacement, manager, cid)):
                 # Admit independently first: if there is no capacity, retain
                 # the existing standby. Count any draining request in budget.
-                if warm and mux.reserve_matches_published_edge(worker):
-                    # Its downloader can catch up while we admit the new probe.
-                    # Retain the proven reserve and account for the unused probe's drain.
-                    self._drop(tuning, replacement, "PROBE_LOST")
-                    tuning.adaptive_unaligned_reserve = None
-                    return
+                if warm:
+                    observed = mux.reserve_recent_overlap(worker)
+                    if observed is not None and (previous[2] is None or observed > previous[2]):
+                        # The downloader can catch up while we admit a replacement.
+                        self._drop(tuning, replacement, "PROBE_LOST")
+                        tuning.adaptive_unaligned_reserve = (worker, now, observed)
+                        return
                 tuning.reserve_retry_after[slot] = now + RETRY_SECONDS
                 tuning.adaptive_bad_since.pop(slot, None)
                 self._drop(tuning, slot, "UNALIGNED_RESERVE")

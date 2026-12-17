@@ -1850,18 +1850,30 @@ class ThreeCabinetTests(unittest.TestCase):
                 pool._drop(tuning, slot, "PROBE_LOST")
                 self.assertTrue(worker.finished.wait(timeout=2))
             tuning.adaptive_probe_until = t
-            for i in range(1, 9):
+            for i in range(1, 17):
                 seq = 5 + i
-                for worker in (primary, reserve):
+                # Sample the second half immediately after primary arrival:
+                # matching reserve payload arrives slightly later in the cycle.
+                for worker, latest in ((primary, seq), (reserve, seq if i <= 8 else seq - 1)):
                     with worker.gateway.lock:
-                        worker.gateway.cache[seq] = (6., f"synced-{seq}".encode())
-                        worker.gateway.latest = seq
+                        worker.gateway.cache[latest] = (6., f"synced-{latest}".encode())
+                        worker.gateway.latest = latest
                 with patch("iptv_gateway.time.monotonic", return_value=t + 6.1 * i):
                     pool.playlist(tuning, tokens[1], t + 6.1 * i)
                     self.assertEqual(mux.history[-1].content, f"synced-{seq}".encode())
                     self.assertFalse(mux.has_aligned_reserve(reserve))
                     self.assertEqual(set(tuning.sources), {1, 2})
             self.assertFalse(reserve.gateway.stop.is_set())
+            before = mux.next_sequence
+            with reserve.gateway.lock:
+                for seq in range(21, 25):
+                    reserve.gateway.cache[seq] = (6., f"synced-{seq}".encode())
+                reserve.gateway.latest = 24
+            primary.gateway.last_progress = primary.gateway.last_segment_download = time.time() - 70
+            with patch("iptv_gateway.time.monotonic", return_value=t + 120):
+                pool.playlist(tuning, tokens[1], t + 120)
+            self.assertIs(mux.source_stream, reserve)
+            self.assertEqual(mux.segment_record(before).content, b"synced-22")
 
     def test_warm_reserve_leaves_a_second_viewers_playing_source_alone(self):
         tokens, _ = self.adaptive_setup()

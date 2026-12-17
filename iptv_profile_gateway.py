@@ -96,7 +96,7 @@ class Tuning:
     adaptive_started: float = 0.0
     adaptive_probe_until: float | None = None
     adaptive_bad_since: dict[int, float] = field(default_factory=dict)
-    adaptive_unaligned_reserve: tuple[object, float] | None = field(default=None, repr=False)
+    adaptive_unaligned_reserve: tuple[object, float, int | None] | None = field(default=None, repr=False)
     adaptive_warm_probe_after: float = 0.0
     retired_anonymous: dict = field(default_factory=dict, repr=False)
     adaptive_waiting: bool = False
