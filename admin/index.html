@@ -29,7 +29,7 @@
     <aside class="sidebar">
       <div class="brand">
         <div class="brandmark">H<span>·</span></div>
-        <div><strong>HeySmart TV</strong><small>CONTROL CENTER</small></div>
+        <div><strong>HeySmart TV</strong><small>ПАНЕЛЬ УПРАВЛЕНИЯ</small></div>
       </div>
       <div class="side-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
       <nav class="side-nav" aria-label="Навигация">
@@ -89,11 +89,11 @@
           <p class="overview-kicker overview-diagnostics-label">ДИАГНОСТИКА</p>
           <div class="dashboard-grid">
             <article class="panel panel-main">
-              <div class="panel-heading"><div><div class="eyebrow">LIVE MONITOR</div><h2>Потоки источников</h2></div><span class="live-label" id="streams-live" hidden><span class="live-dot"></span> LIVE</span></div>
+              <div class="panel-heading"><div><div class="eyebrow">ВХОДЯЩИЕ ПОТОКИ</div><h2>Потоки источников</h2></div><span class="live-label" id="streams-live" hidden><span class="live-dot"></span> LIVE</span></div>
               <div id="streams-list" class="streams-list"><div class="empty-state">Загрузка трансляций…</div></div>
             </article>
             <article class="panel coverage-panel">
-              <div class="panel-heading"><div><div class="eyebrow">PROGRAM GUIDE</div><h2>Покрытие EPG</h2></div></div>
+              <div class="panel-heading"><div><div class="eyebrow">ТЕЛЕПРОГРАММА</div><h2>Покрытие EPG</h2></div></div>
               <div class="coverage-circle" id="coverage-circle"><div class="coverage-inner"><strong id="coverage-percent">—</strong><small>КАНАЛОВ</small></div></div>
               <div class="legend"><div><span class="legend-dot good"></span> С телепрограммой <strong id="legend-covered">—</strong></div><div><span class="legend-dot muted"></span> Без телепрограммы <strong id="legend-missing">—</strong></div></div>
               <button type="button" class="text-link" data-go="epg">Подробнее о покрытии <span>↗</span></button>
@@ -131,33 +131,33 @@
         </section>
 
         <section class="view" id="view-cdn" hidden>
+          <div class="view-heading"><div><div class="eyebrow">ПРЯМОЙ ЭФИР</div><h1>CDN-монитор</h1><p>Выбери телевизор и канал, чтобы проверить выдачу шлюза и готовность резервов.</p></div><span class="status-pill" id="cdn-monitor-status">Ожидание эфира</span></div>
           <div class="cdn-cabin-switch" id="cdn-cabin-switch" role="group" aria-label="Чей телевизор смотрим"></div>
-          <div class="view-heading"><div><div class="eyebrow">STREAM RELIABILITY / LIVE</div><h1>CDN-монитор<span class="accent">.</span></h1><p>Контроль резервирования всех ТВ-каналов. Выбери телевизор и текущий канал, чтобы видеть настоящую подачу HLS и состояние его резервов.</p></div><span class="status-pill" id="cdn-monitor-status">Ожидание эфира</span></div>
           <div class="cdn-channel-picker"><label for="cdn-channel-select">Канал для диагностики</label><select id="cdn-channel-select" aria-label="Активный канал для просмотра CDN"></select><span id="cdn-channel-help">Данные появляются после включения канала на телевизоре.</span></div>
           <div class="cdn-monitor-stats">
             <article class="metric"><div class="metric-top">Выбранный источник <span>◉</span></div><div class="cdn-monitor-metric" id="cdn-monitor-selected">—</div><div class="metric-caption" id="cdn-monitor-selected-sub">Проверяем поток</div></article>
-            <article class="metric"><div class="metric-top">Новых кадров для ТВ <span>↗</span></div><div class="cdn-monitor-metric" id="cdn-monitor-progress">—</div><div class="metric-caption">Прошло с последнего продвижения HLS</div></article>
+            <article class="metric"><div class="metric-top">Последнее обновление плейлиста <span>↗</span></div><div class="cdn-monitor-metric" id="cdn-monitor-progress">—</div><div class="metric-caption">Время без новых сегментов от шлюза</div></article>
             <article class="metric"><div class="metric-top">Запас в кэше <span>▥</span></div><div class="cdn-monitor-metric" id="cdn-monitor-cache">—</div><div class="metric-caption" id="cdn-monitor-cache-sub">Видео, сохранённое в мультиплексоре</div></article>
             <article class="metric"><div class="metric-top">Переключения <span>⇄</span></div><div class="cdn-monitor-metric" id="cdn-monitor-switches">—</div><div class="metric-caption">За сохранённую историю канала</div></article>
           </div>
           <article class="panel cdn-detail-panel">
-            <div class="panel-heading"><div><div class="eyebrow">DIAGNOSTICS</div><h2>Диагностика резервирования</h2></div><span class="resource-refresh">Проверка конфигурации</span></div>
+            <div class="panel-heading"><div><div class="eyebrow">ДИАГНОСТИКА</div><h2>Диагностика резервирования</h2></div><span class="resource-refresh">Проверка конфигурации</span></div>
             <div class="cdn-monitor-diagnostic" id="cdn-monitor-diagnostic" role="status" aria-live="polite">Проверяем состояние мульти-CDN…</div>
           </article>
           <article class="panel cdn-detail-panel">
-            <div class="panel-heading"><div><div class="eyebrow">UPSTREAM SOURCES</div><h2>Состояние CDN</h2></div><span class="resource-refresh">Обновление каждые 15 с</span></div>
+            <div class="panel-heading"><div><div class="eyebrow">ВХОДЯЩИЕ ПОТОКИ</div><h2>Состояние CDN</h2></div><span class="resource-refresh">Обновление каждые 15 с</span></div>
             <div class="cdn-monitor-sources" id="cdn-monitor-sources"><div class="empty-state">Подключаем данные источников…</div></div>
             <p class="note">Названия берутся из кабинетов ТВ. Резерв доступен только когда этот канал найден в другом кабинете и там есть свободная ёмкость. Зелёный статус означает поступление новых сегментов, а не гарантированно непрерывное воспроизведение.</p>
           </article>
           <article class="panel cdn-detail-panel">
-            <div class="panel-heading"><div><div class="eyebrow">EVENT HISTORY</div><h2>Последние переключения</h2></div><span class="resource-refresh" id="cdn-last-event">Нет событий</span></div>
+            <div class="panel-heading"><div><div class="eyebrow">ИСТОРИЯ</div><h2>Последние переключения</h2></div><span class="resource-refresh" id="cdn-last-event">Нет событий</span></div>
             <div class="cdn-event-list" id="cdn-monitor-events"><div class="empty-state">История появится после выбора источника.</div></div>
             <p class="note">Шлюз хранит по 20 последних событий на канал. После очистки видеокеша остаётся история 32 последних каналов каждого кабинета. Перезапуск шлюза очищает журнал.</p>
           </article>
         </section>
 
         <section class="view" id="view-channels" hidden>
-          <div class="view-heading"><div><div class="eyebrow">CHANNEL DIRECTORY</div><h1>Все каналы<span class="accent">.</span></h1><p>Поиск, категории и наличие программы передач.</p></div><span class="count-chip" id="channels-total">— каналов</span></div>
+          <div class="view-heading"><div><div class="eyebrow">КАТАЛОГ</div><h1>Все каналы</h1><p>Поиск, категории и наличие программы передач.</p></div><span class="count-chip" id="channels-total">— каналов</span></div>
           <article class="panel table-panel">
             <div class="filters">
               <div class="search-wrap"><span aria-hidden="true">⌕</span><input id="channel-search" type="search" placeholder="Найти канал по названию" aria-label="Поиск канала"></div>
@@ -170,7 +170,7 @@
         </section>
 
         <section class="view" id="view-epg" hidden>
-          <div class="view-heading"><div><div class="eyebrow">ELECTRONIC PROGRAM GUIDE</div><h1>Телепрограмма<span class="accent">.</span></h1><p>Покрытие каталога и актуальность данных XMLTV.</p></div><span class="status-pill" id="epg-badge">Проверка…</span></div>
+          <div class="view-heading"><div><div class="eyebrow">ПРОГРАММА ПЕРЕДАЧ</div><h1>Телепрограмма</h1><p>Покрытие каталога и актуальность данных XMLTV.</p></div><span class="status-pill" id="epg-badge">Проверка…</span></div>
           <div class="epg-layout">
             <article class="panel epg-hero"><div class="eyebrow">COVERAGE</div><div class="epg-big" id="epg-big">—</div><p>Каналов с реальной программой передач</p><div class="coverage-bar"><div id="epg-progress"></div></div><div class="epg-numbers"><span id="epg-covered-total">— с EPG</span><span id="epg-uncovered-total">— без EPG</span></div></article>
             <article class="panel compact-panel"><div class="eyebrow">SOURCE DETAILS</div><h2>Файл программы</h2><div class="line-stat"><span>Формат</span><strong>XMLTV · GZIP</strong></div><div class="line-stat"><span>Размер</span><strong id="epg-file-size">—</strong></div><div class="line-stat"><span>Передач</span><strong id="epg-programmes">—</strong></div><div class="line-stat"><span>Обновлён</span><strong id="epg-updated">—</strong></div><p class="note">EPG доступен телевизорам через защищённую ссылку в плейлисте.</p><button type="button" class="text-link" data-go="tv">Кабинеты и ссылки M3U/EPG <span>↗</span></button></article>
@@ -182,8 +182,8 @@
         <section class="view" id="view-tv" hidden>
           <div class="view-heading">
             <div>
-              <div class="eyebrow">FOUR INDEPENDENT TV PROFILES</div>
-              <h1>Кабинеты ТВ<span class="accent">.</span></h1>
+              <div class="eyebrow">ПОДКЛЮЧЕНИЯ</div>
+              <h1>Кабинеты ТВ</h1>
               <p>Пять независимых M3U-источников, индивидуальные лимиты потоков и отдельные ссылки для телевизоров.</p>
             </div>
             <span class="status-pill">5 профилей</span>
@@ -212,7 +212,7 @@
 
         <section class="view" id="view-stability" hidden>
           <div class="view-heading">
-            <div><h1>Стабильность выдачи<span class="accent">.</span></h1><p>Что шлюз отдаёт плеерам и где выдача прерывается.</p></div>
+            <div><h1>Стабильность выдачи</h1><p>Что шлюз отдаёт плеерам и где выдача прерывается.</p></div>
             <div class="period-controls">
               <label>Кабинет <select id="stability-slot"><option value="0">Все кабинеты</option></select></label>
               <select id="stability-days" aria-label="Период стабильности"><option value="1">За 24 часа</option><option value="7">За 7 дней</option><option value="30">За 30 дней</option></select>
@@ -235,7 +235,7 @@
 
         <section class="view" id="view-history" hidden>
           <div class="view-heading">
-            <div><div class="eyebrow">VIEWING ANALYTICS</div><h1>История просмотров<span class="accent">.</span></h1><p>Какие каналы запрашивались и приблизительное время просмотра.</p></div>
+            <div><div class="eyebrow">VIEWING ANALYTICS</div><h1>История просмотров</h1><p>Какие каналы запрашивались и приблизительное время просмотра.</p></div>
             <div class="period-controls"><label>Кабинет <select id="history-slot"><option value="1">Основной</option><option value="0">Все кабинеты</option></select></label>
             <select id="history-days" aria-label="Период истории просмотров"><option value="1">За 24 часа</option><option value="7" selected>За 7 дней</option><option value="30">За 30 дней</option></select></div>
           </div>
@@ -259,7 +259,7 @@
           </section>
           <div class="dashboard-grid">
             <article class="panel panel-main">
-              <div class="panel-heading"><div><div class="eyebrow">TOP CHANNELS</div><h2>По времени просмотра</h2></div></div>
+              <div class="panel-heading"><div><div class="eyebrow">СТАТИСТИКА</div><h2>По времени просмотра</h2></div></div>
               <div id="history-ranking" class="history-ranking"><div class="empty-state">Загрузка истории…</div></div>
               <div class="history-event-pages" id="history-rank-pages" hidden>
                 <button id="history-rank-prev" type="button">Назад</button><span id="history-rank-page"></span>
@@ -267,7 +267,7 @@
               </div>
             </article>
             <article class="panel">
-              <div class="panel-heading"><div><div class="eyebrow">RECENT ACTIVITY</div><h2>Последние подключения</h2></div></div>
+              <div class="panel-heading"><div><div class="eyebrow">ИСТОРИЯ</div><h2>Последние подключения</h2></div></div>
               <div id="history-recent" class="history-recent"><div class="empty-state">Загрузка истории…</div></div>
               <div class="history-event-pages" id="history-recent-pages" hidden>
                 <button id="history-recent-prev" type="button">Назад</button><span id="history-recent-page"></span>
@@ -280,7 +280,7 @@
 
         <section class="view" id="view-incidents" hidden>
           <div class="view-heading">
-            <div><div class="eyebrow">STREAMING INCIDENTS</div><h1>Ошибки и зависания<span class="accent">.</span></h1><p>Хронология сетевых ошибок, проблем буфера и остановок потока.</p></div>
+            <div><div class="eyebrow">ЖУРНАЛ СОБЫТИЙ</div><h1>Ошибки и зависания</h1><p>Хронология сетевых ошибок, проблем буфера и остановок потока.</p></div>
             <div class="period-controls">
               <select id="incident-days" aria-label="Период ошибок"><option value="1">За 24 часа</option><option value="7" selected>За 7 дней</option><option value="30">За 30 дней</option></select>
               <select id="incident-filter" aria-label="Тип события">
@@ -303,7 +303,7 @@
             <article class="metric"><div class="metric-top">Медленные загрузки <span>◴</span></div><div class="metric-number" id="incident-slow">—</div><div class="metric-caption">Сегменты медленнее их длительности</div></article>
           </div>
           <article class="panel table-panel">
-            <div class="incident-table-top"><div><div class="eyebrow">EVENT LOG</div><h2>Журнал инцидентов</h2></div><span id="incident-total" class="count-chip">—</span></div>
+            <div class="incident-table-top"><div><div class="eyebrow">ХРОНОЛОГИЯ</div><h2>Журнал инцидентов</h2></div><span id="incident-total" class="count-chip">—</span></div>
             <div class="table-scroll"><table><thead><tr><th>Когда</th><th>Канал</th><th>Событие</th><th>Детали</th><th>Длительность</th></tr></thead><tbody id="incident-table"><tr><td colspan="5">Загрузка событий…</td></tr></tbody></table></div>
             <div class="table-footer incident-actions">
               <span>Показано до 200 последних событий за период</span>
@@ -319,7 +319,7 @@
         </section>
 
         <section class="view" id="view-system" hidden>
-          <div class="view-heading"><div><div class="eyebrow">SYSTEM HEALTH</div><h1>Диагностика<span class="accent">.</span></h1><p>Ключевые показатели сервера без доступа к приватным ссылкам IPTV.</p></div><span class="status-pill" id="system-badge">Проверка…</span></div>
+          <div class="view-heading"><div><div class="eyebrow">СОСТОЯНИЕ СЕРВЕРА</div><h1>Диагностика</h1><p>Ключевые показатели сервера без доступа к приватным ссылкам IPTV.</p></div><span class="status-pill" id="system-badge">Проверка…</span></div>
           <div class="secondary-grid">
             <article class="panel compact-panel"><div class="panel-heading"><div><div class="eyebrow">STREAMING</div><h2>Буфер и подключения</h2></div></div><div class="line-stat"><span>Потоки подписок</span><strong id="sys-subscription-capacity">—</strong></div><div class="line-stat"><span>Запросы к Edem</span><strong id="sys-capacity">—</strong></div><div class="line-stat"><span>Буфер HLS</span><strong id="sys-delay">—</strong></div><div class="line-stat"><span>Отказы по лимиту</span><strong id="sys-denials">—</strong></div><div class="line-stat"><span>Таймауты старта</span><strong id="sys-timeouts">—</strong></div></article>
             <article class="panel compact-panel"><div class="panel-heading"><div><div class="eyebrow">SERVER</div><h2>Состояние</h2></div></div><div class="line-stat"><span>Шлюз</span><strong id="sys-online">—</strong></div><div class="line-stat"><span>Запросы каталога</span><strong id="sys-catalog">—</strong></div><div class="line-stat"><span>Время работы панели</span><strong id="sys-uptime">—</strong></div><div class="line-stat"><span>Версия панели</span><strong>1.0</strong></div><div class="line-stat"><span>CPU VPS</span><strong id="sys-vps-cpu">—</strong></div><div class="line-stat"><span>RAM VPS</span><strong id="sys-vps-ram">—</strong></div><div class="line-stat"><span>Диск VPS</span><strong id="sys-vps-disk">—</strong></div><div class="line-stat"><span>CPU шлюза</span><strong id="sys-service-cpu">—</strong></div><div class="line-stat"><span>RAM шлюза</span><strong id="sys-service-ram">—</strong></div></article>

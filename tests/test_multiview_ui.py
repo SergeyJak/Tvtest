@@ -16,6 +16,45 @@ except ImportError:
 
 @unittest.skipUnless(sync_playwright, "Rendered UI test requires Playwright and Chromium")
 class MultiViewUiTests(unittest.TestCase):
+    def test_all_admin_views_use_the_same_dark_shell_and_fit_the_viewport(self):
+        fixture = test_profiles.ThreeCabinetTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        state = fixture.admin_state()
+        state.password = "local-theme-test-password-only"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_admin_handler(state, secure_cookies=False))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        views = ("overview", "stability", "cdn", "channels", "epg", "tv", "history", "incidents", "system")
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=shutil.which("chromium") or shutil.which("google-chrome"))
+            page = browser.new_page(viewport={"width": 1140, "height": 830})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            with page.expect_response("**/admin/api/session"):
+                page.goto(f"http://127.0.0.1:{server.server_port}/admin/")
+            expect(page.locator("body")).to_have_css("background-color", "rgb(21, 23, 22)")
+            page.locator("#password").fill(state.password)
+            page.locator("#login-button").click()
+            expect(page.locator("#app")).to_be_visible()
+            expect(page.locator("#overall-status")).to_contain_text("Шлюз")
+            for width in (1140, 768, 390, 320):
+                page.set_viewport_size({"width": width, "height": 830})
+                for name in views:
+                    with self.subTest(width=width, view=name):
+                        page.locator(f".nav-button[data-target='{name}']").click()
+                        view = page.locator(f"#view-{name}")
+                        expect(view).to_be_visible()
+                        expect(page.locator(".workspace")).to_have_css("background-color", "rgb(21, 23, 22)")
+                        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
+                                        f"{name} overflows at {width}px")
+                        bounds = view.locator("h1").bounding_box()
+                        shell = page.locator(".workspace").bounding_box()
+                        self.assertLessEqual(bounds["x"] - shell["x"], 41)
+            self.assertEqual(errors, [])
+            browser.close()
+
     def test_overview_separates_stale_playlist_from_fresh_source_and_no_data(self):
         fixture = test_profiles.ThreeCabinetTests()
         fixture.setUp()
