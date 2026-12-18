@@ -289,7 +289,7 @@
     const delayedCount = sessions.filter(isOutputDelayed).length;
     text("overview-viewers", data.gateway_online ? n(items.length) : "—");
     text("overview-viewers-note", !data.gateway_online ? "Нет данных о просмотрах" :
-      !items.length ? "Нет активных просмотров" : exact ? "Устройства определены" : "Количество оценочное");
+      !items.length ? "Нет сессий Multi-CDN" : exact ? "Устройства определены" : "Количество оценочное");
     text("overview-delayed", data.gateway_online && (!sessions.length || measuredCount) ?
       n(delayedCount) : "—");
     text("overview-delayed-note", !data.gateway_online ? "Нет данных от шлюза" :
@@ -307,8 +307,8 @@
       const icon = element("span", "overview-empty-icon" + (data.gateway_online ? " is-idle" : ""),
         data.gateway_online ? "" : "!");
       icon.setAttribute("aria-hidden", "true");
-      empty.append(icon, element("strong", "", data.gateway_online ? "Сейчас никто не смотрит" : "Текущие просмотры неизвестны"),
-        element("span", "", data.gateway_online ? "Когда начнётся просмотр, здесь появятся канал и источник." :
+      empty.append(icon, element("strong", "", data.gateway_online ? "Нет активных сессий Multi-CDN" : "Текущие просмотры неизвестны"),
+        element("span", "", data.gateway_online ? "Другие входящие потоки показаны ниже." :
           "Нет связи со шлюзом. Попробуй обновить данные."));
       target.append(empty);
       return;
@@ -635,9 +635,10 @@
       online ? "● Шлюз на связи" : "● Шлюз недоступен", !online);
     badge("system-badge", online ? "● На связи" : "● Нет связи", !online);
     text("metric-channels", n(data.channels));
-    text("metric-streams", n(data.upstream_requests_active));
-    text("metric-queue", n(data.upstream_requests_waiting));
-    text("metric-capacity", data.upstream_request_limit != null ? " / " + n(data.upstream_request_limit) : "");
+    text("metric-streams", online ? n(data.upstream_requests_active) : "—");
+    text("metric-queue", online ? n(data.upstream_requests_waiting) : "—");
+    text("metric-capacity", online && data.upstream_request_limit != null ?
+      " / " + n(data.upstream_request_limit) : "");
     const inputLimit = data.max_streams, inputActive = data.active_streams;
     const inputKnown = online && Number.isFinite(inputLimit) && inputLimit > 0 &&
       Number.isFinite(inputActive) && inputActive >= 0;
@@ -1404,7 +1405,9 @@
         text("connection-error", "Нет связи с админкой. Текущие показатели недоступны.");
         updateOverview({...last, connection_lost: true, gateway_online: false,
           resources: {}, cached_mib: null, stalled_streams: null, active_streams: null,
-          max_streams: null, streams: [], delay_seconds: null, stream_limit_denials: null,
+          max_streams: null, streams: [], upstream_requests_active: null,
+          upstream_requests_waiting: null, upstream_request_limit: null,
+          delay_seconds: null, stream_limit_denials: null,
           warmup_timeouts: null, catalog_requests: null, admin_uptime_seconds: null});
       } else if (!app.hidden) {
         text("last-updated", "Не удалось обновить дополнительные данные");

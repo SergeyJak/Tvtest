@@ -27,7 +27,9 @@ class MultiViewUiTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         data = state.overview()
-        data.update(gateway_online=True, channels=2774, active_streams=2, max_streams=7)
+        data.update(gateway_online=True, channels=2774, active_streams=2, max_streams=7,
+                    upstream_requests_active=3, upstream_request_limit=7, upstream_requests_waiting=2)
+        send_overview = {"status": 200}
         data["multi_cdn"] = [
             {"home_cabinet": 1, "selected_cabinet": 1, "channel": "Bridge Hits HD", "tuned": True,
              "last_playlist_progress_seconds": 94, "sources": [{"cabinet": 1, "fresh": True}],
@@ -42,7 +44,9 @@ class MultiViewUiTests(unittest.TestCase):
             page = browser.new_page(viewport={"width": 390, "height": 844})
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.route("**/admin/api/overview", lambda route: route.fulfill(json=data))
+            page.route("**/admin/api/overview", lambda route: route.fulfill(
+                status=send_overview["status"], json=data if send_overview["status"] == 200 else {}
+            ))
             with page.expect_response("**/admin/api/session"):
                 page.goto(f"http://127.0.0.1:{server.server_port}/admin/")
             page.locator("#password").fill(state.password)
@@ -64,12 +68,26 @@ class MultiViewUiTests(unittest.TestCase):
             expect(page.locator("#overview-delayed")).to_have_text("—")
             data["multi_cdn"] = []
             page.locator("#refresh-button").click()
-            expect(page.get_by_text("Сейчас никто не смотрит", exact=True)).to_be_visible()
-            data["gateway_online"] = False
+            expect(page.get_by_text("Нет активных сессий Multi-CDN", exact=True)).to_be_visible()
+            data["streams"] = [{"name": "Обычный HLS", "viewers": [1], "ready": True}]
             page.locator("#refresh-button").click()
+            expect(page.get_by_text("Обычный HLS", exact=True)).to_be_visible()
+            expect(page.get_by_text("Нет активных сессий Multi-CDN", exact=True)).to_be_visible()
+            expect(page.get_by_text("Сейчас никто не смотрит", exact=True)).to_have_count(0)
+            expect(page.locator("#overview-viewers")).to_have_text("0")
+            expect(page.locator("#metric-streams")).to_have_text("3")
+            expect(page.locator("#metric-queue")).to_have_text("2")
+            send_overview["status"] = 503
+            page.locator("#refresh-button").click()
+            expect(page.locator("#connection-error")).to_be_visible()
             expect(page.locator("#overview-viewers")).to_have_text("—")
             expect(page.locator("#overview-delayed")).to_have_text("—")
+            expect(page.locator("#metric-streams")).to_have_text("—")
+            expect(page.locator("#metric-queue")).to_have_text("—")
+            expect(page.locator("#metric-capacity")).to_have_text("")
             expect(page.get_by_text("Текущие просмотры неизвестны", exact=True)).to_be_visible()
+            page.set_viewport_size({"width": 320, "height": 780})
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             self.assertEqual(errors, [])
             browser.close()
 
