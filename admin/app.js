@@ -657,8 +657,8 @@
     text("legend-covered", n(data.epg.covered));
     text("legend-missing", data.epg.covered === null ? "—" : n(Math.max(0, data.channels - data.epg.covered)));
     $("coverage-circle").style.background = percent === null
-      ? "conic-gradient(#ded7c9 0% 100%)"
-      : "conic-gradient(#5c815e 0% " + percent + "%, #ded7c9 " + percent + "% 100%)";
+      ? "conic-gradient(#3b4239 0% 100%)"
+      : "conic-gradient(#91ad82 0% " + percent + "%, #3b4239 " + percent + "% 100%)";
     text("status-gateway", online ? "Работает" : "Недоступен");
     text("status-limit", n(data.subscription_stream_limit ?? data.upstream_request_limit));
     text("status-delay", data.delay_seconds === null ? "—" : n(data.delay_seconds) + " с");
