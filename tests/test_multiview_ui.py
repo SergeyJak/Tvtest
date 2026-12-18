@@ -16,6 +16,81 @@ except ImportError:
 
 @unittest.skipUnless(sync_playwright, "Rendered UI test requires Playwright and Chromium")
 class MultiViewUiTests(unittest.TestCase):
+    def test_overview_separates_stale_playlist_from_fresh_source_and_no_data(self):
+        fixture = test_profiles.ThreeCabinetTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        state = fixture.admin_state()
+        state.password = "local-overview-test-password"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_admin_handler(state, secure_cookies=False))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        data = state.overview()
+        data.update(gateway_online=True, channels=2774, active_streams=2, max_streams=7,
+                    upstream_requests_active=3, upstream_request_limit=7, upstream_requests_waiting=2)
+        send_overview = {"status": 200}
+        data["multi_cdn"] = [
+            {"home_cabinet": 1, "selected_cabinet": 1, "channel": "Bridge Hits HD", "tuned": True,
+             "last_playlist_progress_seconds": 94, "sources": [{"cabinet": 1, "fresh": True}],
+             "viewer_devices": [{"name": "Кристина", "identified": True}, {"name": "Второй ТВ", "identified": True}]},
+            {"home_cabinet": 2, "selected_cabinet": 2, "channel": "Первый канал", "tuned": True,
+             "last_playlist_progress_seconds": 4, "sources": [{"cabinet": 2, "fresh": True}]},
+            {"home_cabinet": 3, "selected_cabinet": 3, "channel": "Классика", "tuned": True,
+             "last_playlist_progress_seconds": None, "sources": [{"cabinet": 3, "fresh": True}]},
+        ]
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=shutil.which("chromium") or shutil.which("google-chrome"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.route("**/admin/api/overview", lambda route: route.fulfill(
+                status=send_overview["status"], json=data if send_overview["status"] == 200 else {}
+            ))
+            with page.expect_response("**/admin/api/session"):
+                page.goto(f"http://127.0.0.1:{server.server_port}/admin/")
+            page.locator("#password").fill(state.password)
+            page.locator("#login-button").click()
+            expect(page.locator("#overview-delayed")).to_have_text("1")
+            expect(page.locator(".viewer-tile[data-delayed='true']")).to_have_count(2)
+            expect(page.get_by_text("Плейлист обновляется", exact=True)).to_have_count(1)
+            expect(page.get_by_text("Нет замера", exact=True)).to_have_count(1)
+            expect(page.locator("#overview-viewers")).to_have_text("4")
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            self.assertLess(page.locator("#cdn-pilot-panel").bounding_box()["y"],
+                            page.locator("#metric-channels").bounding_box()["y"])
+            page.locator("#overview-alert").click()
+            expect(page.locator("#view-incidents")).to_be_visible()
+            page.locator(".nav-button[data-target='overview']").click()
+            expect(page.locator("#view-overview")).to_be_visible()
+            data["multi_cdn"] = [data["multi_cdn"][-1]]
+            page.locator("#refresh-button").click()
+            expect(page.locator("#overview-delayed")).to_have_text("—")
+            data["multi_cdn"] = []
+            page.locator("#refresh-button").click()
+            expect(page.get_by_text("Нет активных сессий Multi-CDN", exact=True)).to_be_visible()
+            data["streams"] = [{"name": "Обычный HLS", "viewers": [1], "ready": True}]
+            page.locator("#refresh-button").click()
+            expect(page.get_by_text("Обычный HLS", exact=True)).to_be_visible()
+            expect(page.get_by_text("Нет активных сессий Multi-CDN", exact=True)).to_be_visible()
+            expect(page.get_by_text("Сейчас никто не смотрит", exact=True)).to_have_count(0)
+            expect(page.locator("#overview-viewers")).to_have_text("0")
+            expect(page.locator("#metric-streams")).to_have_text("3")
+            expect(page.locator("#metric-queue")).to_have_text("2")
+            send_overview["status"] = 503
+            page.locator("#refresh-button").click()
+            expect(page.locator("#connection-error")).to_be_visible()
+            expect(page.locator("#overview-viewers")).to_have_text("—")
+            expect(page.locator("#overview-delayed")).to_have_text("—")
+            expect(page.locator("#metric-streams")).to_have_text("—")
+            expect(page.locator("#metric-queue")).to_have_text("—")
+            expect(page.locator("#metric-capacity")).to_have_text("")
+            expect(page.get_by_text("Текущие просмотры неизвестны", exact=True)).to_be_visible()
+            page.set_viewport_size({"width": 320, "height": 780})
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            self.assertEqual(errors, [])
+            browser.close()
+
     def test_concurrent_viewers_keep_their_channel_and_recover_from_a_failed_poll(self):
         fixture = test_profiles.ThreeCabinetTests()
         fixture.setUp()
