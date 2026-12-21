@@ -1693,6 +1693,67 @@ class ThreeCabinetTests(unittest.TestCase):
             self.assertTrue(rejected.gateway.stop.is_set())
             self.assertGreater(tuning.reserve_retry_after[2], now)
 
+    def check_rejected_probe_drop_excludes_concurrent_recovery(self, *, cold):
+        tokens, managers = self.adaptive_setup()
+        owner = managers[1]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="viewer")
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        pool = self.registry.adaptive_pool
+        primary, rejected = (dict(candidates)[slot] for slot in (1, 2))
+        now = time.monotonic()
+        drop = pool._drop
+        recovered = threading.Event()
+        stopped = []
+
+        def recover_if_unlocked():
+            gw = rejected.gateway
+            if gw.lock.acquire(blocking=False):
+                try:
+                    gw.last_error = None
+                    gw.manifest_failure_streak = 0
+                    gw.cache[1] = (6.0, b"recovered")
+                    gw.last_segment_download = time.time()
+                    recovered.set()
+                finally:
+                    gw.lock.release()
+
+        def drop_with_competing_downloader(current, slot, reason):
+            if slot == 2:
+                downloader = threading.Thread(target=recover_if_unlocked)
+                downloader.start()
+                downloader.join(timeout=2)
+                self.assertFalse(downloader.is_alive())
+                stopped.append(reason)
+            return drop(current, slot, reason)
+
+        if not cold:
+            self.fill_cache(primary, "primary")
+            mux.playlist(tokens[1], [(1, primary)], now=now, align_switch=True)
+        with self.registry.lock:
+            if not cold:
+                for slot in set(tuning.sources) - {1, 2}:
+                    worker = tuning.sources[slot][1]
+                    tuning.reserve_retry_after[slot] = now + 120
+                    pool._drop(tuning, slot, "PROBE_LOST")
+                    self.assertTrue(worker.finished.wait(2))
+            rejected.upstream_started_at = now - 1
+            self.mark_manifest_rejection(rejected, 401)
+            with patch.object(pool, "_drop", side_effect=drop_with_competing_downloader):
+                if cold:
+                    pool._rotate_cold_probe(tuning, now, set())
+                else:
+                    self.assertTrue(pool._rotate_rejected_reserve(tuning, now))
+            self.assertTrue(stopped, "The rejected worker must reach the drop path")
+            self.assertFalse(recovered.is_set(), "Recovery must not interleave with stopping")
+            self.assertTrue(rejected.gateway.stop.is_set())
+            self.assertFalse(primary.gateway.stop.is_set())
+
+    def test_adaptive_rejected_cold_probe_stop_is_atomic(self):
+        self.check_rejected_probe_drop_excludes_concurrent_recovery(cold=True)
+
+    def test_adaptive_rejected_warm_probe_stop_is_atomic(self):
+        self.check_rejected_probe_drop_excludes_concurrent_recovery(cold=False)
+
     def test_adaptive_cold_probe_rotation_default(self):
         self.check_adaptive_cold_probe_rotation(False)
 

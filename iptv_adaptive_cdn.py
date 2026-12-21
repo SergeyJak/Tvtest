@@ -232,6 +232,24 @@ class AdaptivePool:
                 return label
         return None
 
+    def _drop_rejected_probe(self, tuning, slot, *, prefix=""):
+        """Recheck and stop under the same lock used to publish recovered media."""
+        manager, worker = tuning.sources[slot]
+        # Match the manager -> gateway order used by ordinary viewer admission.
+        # The registry lock is already held, so the tuning cannot change here.
+        with manager.lock, worker.gateway.lock:
+            if (worker is tuning.mux.source_stream
+                    or manager.active.get(worker.channel.id) is not worker
+                    or not worker.standby or worker.pinned or worker.pending_requests
+                    or worker.gateway.stop.is_set()):
+                return None
+            rejection = self._empty_manifest_rejection(worker)
+            if not rejection:
+                return None
+            reason = prefix + rejection
+            self._drop(tuning, slot, reason)
+            return reason
+
     def _cooldown_subscription(self, tuning, failed_manager, now):
         # Per tuning/channel, not a global ban on a provider or another TV.
         reg = self.registry
@@ -285,11 +303,15 @@ class AdaptivePool:
         # All aliases of the failed subscription share the same cooldown.
         # Otherwise dropping cabinet 1 would immediately admit cabinet 4
         # on the very same provider key instead of trying an independent CDN.
-        if rejection and not self._empty_manifest_rejection(worker):
-            return  # The worker recovered while availability was checked.
-        self._cooldown_subscription(tuning, failed_manager, now)
-        reason = "STARTUP_" + rejection if rejection else "STARTUP_NO_VIDEO_PROGRESS"
-        self._drop(tuning, slot, reason)
+        if rejection:
+            reason = self._drop_rejected_probe(tuning, slot, prefix="STARTUP_")
+            if reason is None:
+                return  # The worker recovered or was claimed during availability checks.
+            self._cooldown_subscription(tuning, failed_manager, now)
+        else:
+            reason = "STARTUP_NO_VIDEO_PROGRESS"
+            self._cooldown_subscription(tuning, failed_manager, now)
+            self._drop(tuning, slot, reason)
         tuning.adaptive_startup_rotations += 1
         tuning.adaptive_last_rotation_at = now
         tuning.adaptive_rotation_delayed = not worker.finished.is_set()
@@ -445,18 +467,17 @@ class AdaptivePool:
                         or not self._open(tuning, replacement, manager, cid)):
                     continue
                 # A manifest can recover during admission; keep it if it did.
-                if (not self._empty_manifest_rejection(worker)
-                        or worker.pinned or worker.pending_requests):
+                reason = self._drop_rejected_probe(tuning, slot)
+                if reason is None:
                     self._drop(tuning, replacement, "PROBE_LOST")
                     return True
                 self._cooldown_subscription(tuning, failed_manager, now)
                 tuning.adaptive_bad_since.pop(slot, None)
-                self._drop(tuning, slot, rejection)
                 tuning.adaptive_unaligned_reserve = None
                 if owner.telemetry is not None:
                     owner.telemetry.incident(
                         owner.telemetry_channel_id(mux.channel_id),
-                        "cdn_probe_rotated", rejection,
+                        "cdn_probe_rotated", reason,
                         diagnostics={"from_cabinet": slot, "available_replacements": [replacement]})
                 return True
         return False
