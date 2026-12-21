@@ -249,6 +249,20 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(gw.source_changes, 1)
         self.assertEqual(gw.manifest_failure_streak, 0)
 
+    def test_repeated_manifest_401_refreshes_configured_source(self):
+        old = "https://source.example/old"
+        new = "https://source.example/new"
+        gw = g.Gateway(old, source_refresher=lambda: new)
+        failure = urllib.error.HTTPError(old, 401, "unauthorized", None, None)
+        with patch.object(g, "media_manifest", side_effect=failure):
+            gw.cycle()
+            self.assertEqual(gw.source_refresh_attempts, 0)
+            gw.cycle()
+        self.assertEqual(gw.source_refresh_attempts, 1)
+        self.assertEqual(gw._url, new)
+        self.assertEqual(gw.manifest_failure_streak, 0)
+        self.assertEqual(gw.manifest_backoff_until, 0)
+
     def test_consecutive_manifest_502_rotates_source_and_resets_backoff(self):
         old = "https://source.example/old"
         new = "https://source.example/new"

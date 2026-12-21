@@ -615,10 +615,10 @@ class Gateway:
                     # backoffs amplified brief provider outages into freezes.
                     delay = min(6.0, 2.0 * (2 ** min(streak - 2, 2)))
                     self.manifest_backoff_until = time.monotonic() + delay
-            # When 404 or repeated 5xx indicates a rotated/expired HLS URL,
-            # resolve a fresh channel URL from the newly configured provider M3U.
+            # A 404 or repeated 401/5xx may mean a rotated/expired HLS URL.
+            # Resolve only from the configured provider M3U; never change credentials.
             # refresh_source has its own 20s cooldown.
-            if code == 404 or (code in (500, 502, 503, 504) and streak >= 2):
+            if code == 404 or (code in (401, 500, 502, 503, 504) and streak >= 2):
                 self.refresh_source()
 
     def _evict(self):

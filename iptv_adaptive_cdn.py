@@ -217,6 +217,47 @@ class AdaptivePool:
             if not worker.finished.is_set()]
         return max(0, limit - len(tuning.adaptive_startup_draining))
 
+    @staticmethod
+    def _empty_manifest_rejection(worker):
+        """Two consecutive 401/404 responses, with no downloaded video to preserve."""
+        gateway = worker.gateway
+        with gateway.lock:
+            label = gateway.last_error
+            failures = gateway.recent_upstream_failures
+            if (label in ("MANIFEST_HTTP_401", "MANIFEST_HTTP_404")
+                    and gateway.manifest_failure_streak >= 2
+                    and len(failures) >= 2
+                    and failures[-1]["type"] == failures[-2]["type"] == label
+                    and not gateway.cache and gateway.last_segment_download is None):
+                return label
+        return None
+
+    def _drop_rejected_probe(self, tuning, slot, *, prefix=""):
+        """Recheck and stop under the same lock used to publish recovered media."""
+        manager, worker = tuning.sources[slot]
+        # Match the manager -> gateway order used by ordinary viewer admission.
+        # The registry lock is already held, so the tuning cannot change here.
+        with manager.lock, worker.gateway.lock:
+            if (worker is tuning.mux.source_stream
+                    or manager.active.get(worker.channel.id) is not worker
+                    or not worker.standby or worker.pinned or worker.pending_requests
+                    or worker.gateway.stop.is_set()):
+                return None
+            rejection = self._empty_manifest_rejection(worker)
+            if not rejection:
+                return None
+            reason = prefix + rejection
+            self._drop(tuning, slot, reason)
+            return reason
+
+    def _cooldown_subscription(self, tuning, failed_manager, now):
+        # Per tuning/channel, not a global ban on a provider or another TV.
+        reg = self.registry
+        for row in reg.store.all():
+            route = reg.routes.get(row["token"])
+            if route is not None and reg._same_subscription(failed_manager, route[0]):
+                tuning.reserve_retry_after[row["slot"]] = now + RETRY_SECONDS
+
     def _rotate_cold_probe(self, tuning, now, waiting_subscriptions):
         """Replace only a failed, unpublished probe when an alternative is free."""
         mux = tuning.mux
@@ -243,8 +284,9 @@ class AdaptivePool:
             age = max(0.0, now - started)
             if h["age_seconds"] is not None:
                 age = min(age, max(0.0, h["age_seconds"]))
-            if age >= max(STARTUP_NO_PROGRESS_SECONDS, h["target_seconds"]):
-                stalled.append((age, self._quality(slot, worker, mux.home_slot), slot))
+            rejection = self._empty_manifest_rejection(worker)
+            if rejection or age >= max(STARTUP_NO_PROGRESS_SECONDS, h["target_seconds"]):
+                stalled.append((age, self._quality(slot, worker, mux.home_slot), slot, rejection))
         if not stalled:
             return
         owner = tuning.manager
@@ -256,17 +298,20 @@ class AdaptivePool:
             return  # Keep the existing probes; never discard the only chance.
         # Oldest lack of video progress first; ties prefer sacrificing the
         # lower-quality candidate rather than the one with more usable data.
-        age, _, slot = min(stalled, key=lambda row: (-row[0], row[1]))
+        age, _, slot, rejection = min(stalled, key=lambda row: (not row[3], -row[0], row[1]))
         failed_manager, worker = tuning.sources[slot]
         # All aliases of the failed subscription share the same cooldown.
         # Otherwise dropping cabinet 1 would immediately admit cabinet 4
         # on the very same provider key instead of trying an independent CDN.
-        reg = self.registry
-        for row in reg.store.all():
-            route = reg.routes.get(row["token"])
-            if route is not None and reg._same_subscription(failed_manager, route[0]):
-                tuning.reserve_retry_after[row["slot"]] = now + RETRY_SECONDS
-        self._drop(tuning, slot, "STARTUP_NO_VIDEO_PROGRESS")
+        if rejection:
+            reason = self._drop_rejected_probe(tuning, slot, prefix="STARTUP_")
+            if reason is None:
+                return  # The worker recovered or was claimed during availability checks.
+            self._cooldown_subscription(tuning, failed_manager, now)
+        else:
+            reason = "STARTUP_NO_VIDEO_PROGRESS"
+            self._cooldown_subscription(tuning, failed_manager, now)
+            self._drop(tuning, slot, reason)
         tuning.adaptive_startup_rotations += 1
         tuning.adaptive_last_rotation_at = now
         tuning.adaptive_rotation_delayed = not worker.finished.is_set()
@@ -277,7 +322,7 @@ class AdaptivePool:
         tuning.adaptive_startup_events.append(event)
         if owner.telemetry is not None:
             owner.telemetry.incident(owner.telemetry_channel_id(mux.channel_id),
-                                     "cdn_probe_rotated", "STARTUP_NO_VIDEO_PROGRESS",
+                                     "cdn_probe_rotated", reason,
                                      diagnostics=event)
         # Do not open the fourth physical source while the old request drains.
         self._fill(tuning, self._startup_limit(tuning, PROBE_LIMIT),
@@ -402,6 +447,41 @@ class AdaptivePool:
                     tuning.adaptive_bad_since.pop(slot, None)
                     self._drop(tuning, slot, "UNSTABLE_RESERVE")
 
+    def _rotate_rejected_reserve(self, tuning, now):
+        """Replace an empty rejected standby only after admitting a free alternative."""
+        mux = tuning.mux
+        owner = tuning.manager
+        if mux.source_stream is None:
+            return False
+        for slot, (failed_manager, worker) in list(tuning.sources.items()):
+            if (worker is mux.source_stream or not worker.standby
+                    or worker.pinned or worker.pending_requests
+                    or worker.upstream_started_at is None):
+                continue
+            rejection = self._empty_manifest_rejection(worker)
+            if not rejection:
+                continue
+            availability = self.snapshot(mux.home_slot, owner, owner.channels[mux.channel_id], tuning)
+            for replacement, manager, cid in self._options(tuning, now):
+                if (availability["pool_slots"].get(str(replacement), {}).get("state") != "AVAILABLE"
+                        or not self._open(tuning, replacement, manager, cid)):
+                    continue
+                # A manifest can recover during admission; keep it if it did.
+                reason = self._drop_rejected_probe(tuning, slot)
+                if reason is None:
+                    self._drop(tuning, replacement, "PROBE_LOST")
+                    return True
+                self._cooldown_subscription(tuning, failed_manager, now)
+                tuning.adaptive_bad_since.pop(slot, None)
+                tuning.adaptive_unaligned_reserve = None
+                if owner.telemetry is not None:
+                    owner.telemetry.incident(
+                        owner.telemetry_channel_id(mux.channel_id),
+                        "cdn_probe_rotated", reason,
+                        diagnostics={"from_cabinet": slot, "available_replacements": [replacement]})
+                return True
+        return False
+
     def _probe_continuity_recovery(self, tuning, now):
         """Replace an unused incompatible reserve, not the selected timeline."""
         mux = tuning.mux
@@ -412,6 +492,8 @@ class AdaptivePool:
                 or any(other.adaptive_waiting and not other.sources
                        for other in reg.tunings.values() if other is not tuning)):
             tuning.adaptive_unaligned_reserve = None
+            return
+        if self._rotate_rejected_reserve(tuning, now):
             return
         selected = tuning.sources.get(mux.source_slot)
         targets = [health["target_seconds"] for health in mux.source_health.values()]
