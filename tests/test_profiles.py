@@ -1607,6 +1607,92 @@ class ThreeCabinetTests(unittest.TestCase):
         self.assertTrue(all(m.session_slots.in_use <= m.session_slots.limit
                             for m in managers.values()))
 
+    @staticmethod
+    def mark_manifest_rejection(worker, code, count=2):
+        gw = worker.gateway
+        label = "MANIFEST_HTTP_" + str(code)
+        with gw.lock:
+            gw.manifest_failure_streak = count
+            gw.last_error = label
+            gw.recent_upstream_failures.clear()
+            for _ in range(count):
+                gw.recent_upstream_failures.append({"type": label})
+
+    def check_rejected_cold_probe_rotates_early(self, code):
+        tokens, managers = self.adaptive_setup()
+        owner = managers[1]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="viewer")
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        pool = self.registry.adaptive_pool
+        workers = dict(candidates)
+        failed = workers[2]
+        now = time.monotonic()
+        for worker in workers.values():
+            worker.upstream_started_at = now - 1
+        with self.registry.lock:
+            self.mark_manifest_rejection(failed, code, count=1)
+            pool._rotate_cold_probe(tuning, now, set())
+            self.assertIn(2, tuning.sources)
+            self.mark_manifest_rejection(failed, code)
+            with patch.object(pool, "snapshot", return_value={"pool_slots": {"4": {"state": "CHANNEL_IN_USE"}}}):
+                pool._rotate_cold_probe(tuning, now, set())
+            self.assertIn(2, tuning.sources)
+            pool._rotate_cold_probe(tuning, now, set())
+            self.assertNotIn(2, tuning.sources)
+            self.assertGreater(tuning.reserve_retry_after[2], now)
+            self.assertTrue(failed.gateway.stop.is_set())
+            self.assertFalse(workers[1].gateway.stop.is_set())
+            self.assertFalse(workers[3].gateway.stop.is_set())
+        self.assertTrue(failed.finished.wait(2))
+        with self.registry.lock:
+            pool.refresh(tuning, time.monotonic())
+            self.assertEqual(set(tuning.sources), {1, 3, 4})
+            self.assertEqual(tuning.adaptive_startup_rotations, 1)
+
+    def test_adaptive_repeated_401_rotates_empty_probe_early(self):
+        self.check_rejected_cold_probe_rotates_early(401)
+
+    def test_adaptive_repeated_404_rotates_empty_probe_early(self):
+        self.check_rejected_cold_probe_rotates_early(404)
+
+    def test_adaptive_rejected_reserve_keeps_selected_and_cached_video(self):
+        tokens, managers = self.adaptive_setup()
+        owner = managers[1]
+        mux, candidates = self.registry.failover_for(tokens[1], owner.order[0], player="viewer")
+        tuning = next(t for t in self.registry.tunings.values() if t.mux is mux)
+        pool = self.registry.adaptive_pool
+        primary, rejected = (dict(candidates)[slot] for slot in (1, 2))
+        now = time.monotonic()
+        self.fill_cache(primary, "primary")
+        mux.playlist(tokens[1], [(1, primary)], now=now, align_switch=True)
+        before = mux.next_sequence
+        with self.registry.lock:
+            for slot in set(tuning.sources) - {1, 2}:
+                worker = tuning.sources[slot][1]
+                tuning.reserve_retry_after[slot] = now + 120
+                pool._drop(tuning, slot, "PROBE_LOST")
+                self.assertTrue(worker.finished.wait(2))
+            tuning.adaptive_probe_until = now
+            rejected.upstream_started_at = now - 2
+            self.mark_manifest_rejection(primary, 404)
+            self.mark_manifest_rejection(rejected, 401)
+            with patch.object(pool, "snapshot", return_value={"pool_slots": {"4": {"state": "CHANNEL_IN_USE"}}}):
+                self.assertFalse(pool._rotate_rejected_reserve(tuning, now))
+            self.assertEqual(set(tuning.sources), {1, 2})
+            # A reserve with buffered media must not be discarded by this fast path.
+            with rejected.gateway.lock:
+                rejected.gateway.cache[1] = (6.0, b"cached")
+            self.assertFalse(pool._rotate_rejected_reserve(tuning, now))
+            with rejected.gateway.lock:
+                rejected.gateway.cache.clear()
+            pool._probe_continuity_recovery(tuning, now)
+            self.assertEqual(set(tuning.sources), {1, 4})
+            self.assertIs(mux.source_stream, primary)
+            self.assertEqual(mux.next_sequence, before)
+            self.assertFalse(primary.gateway.stop.is_set())
+            self.assertTrue(rejected.gateway.stop.is_set())
+            self.assertGreater(tuning.reserve_retry_after[2], now)
+
     def test_adaptive_cold_probe_rotation_default(self):
         self.check_adaptive_cold_probe_rotation(False)
 
