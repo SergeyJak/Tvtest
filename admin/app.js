@@ -48,6 +48,7 @@
   function showLogin() {
     closePreview();
     state.overview = null;
+    cpuHistory.length = 0;
     stabilityRequest++;
     resetStability();
     text("stability-reset-status", "");
@@ -120,6 +121,38 @@
     bar.parentElement.setAttribute("aria-valuenow", available ? String(Math.round(pctValue)) : "0");
     bar.parentElement.setAttribute("aria-valuetext", available ? percentLabel(value) : "Нет данных");
   }
+  const cpuHistory = [];
+  function renderCpuHistory(data) {
+    const sample = data.resources?.sampled_at;
+    const value = data.resources?.vps?.cpu_percent;
+    if (data.connection_lost || !Number.isFinite(sample) ||
+        !Number.isFinite(value) || value < 0 || value > 100) {
+      cpuHistory.length = 0;
+    } else {
+      const last = cpuHistory.at(-1);
+      if (!last || sample > last.time) {
+        cpuHistory.push({time: sample, value});
+        while (cpuHistory.length > 21 || sample - cpuHistory[0].time > 300)
+          cpuHistory.shift();
+      }
+    }
+    const graph = $("cpu-history");
+    const count = cpuHistory.length;
+    const start = cpuHistory[0]?.time ?? 0;
+    const span = (cpuHistory.at(-1)?.time ?? 0) - start;
+    const points = cpuHistory.map(point =>
+      String(Math.round((span ? 100 * (point.time - start) / span : 50) * 100) / 100) +
+      "," + String(100 - point.value)).join(" ");
+    graph.querySelector("polyline").setAttribute("points", points);
+    const dot = graph.querySelector("circle");
+    dot.toggleAttribute("hidden", count !== 1);
+    if (count === 1) dot.setAttribute("cy", String(100 - cpuHistory[0].value));
+    // A single real sample remains visible as a dot instead of a fabricated line.
+    graph.dataset.samples = count;
+    graph.setAttribute("aria-label", count ? "CPU: " + count + " замеров за " + span + " с" : "График CPU: нет замеров");
+    text("cpu-history-note", count > 1 ? span + " с · " + count + " зам." :
+      count ? "1 замер · ждём следующий" : "Нет замеров");
+  }
   function updateResources(data) {
     const vps = data.resources?.vps || {};
     const service = data.resources?.service || {};
@@ -139,6 +172,7 @@
          (vps.cores ? " / " + vps.cores + " CPU" : ""));
     text("vps-rx", rate(vps.rx_bytes_per_second));
     text("vps-tx", rate(vps.tx_bytes_per_second));
+    renderCpuHistory(data);
     resourceBar("vps-cpu-bar", vps.cpu_percent);
     resourceBar("vps-ram-bar", ram.percent);
     resourceBar("vps-disk-bar", disk.percent);
@@ -271,6 +305,103 @@
   function isOutputDelayed(session) {
     return (playlistAge(session) ?? 0) >= 18;
   }
+  function topologyNode(icon, title, detail, health) {
+    const node = element("div", "topology-node");
+    node.dataset.health = health;
+    const medal = element("span", "topology-icon");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", "#" + icon);
+    svg.append(use);
+    medal.append(svg);
+    const copy = element("div", "topology-copy");
+    copy.append(element("strong", "", title), element("small", "", detail));
+    node.append(medal, copy);
+    return node;
+  }
+  function renderTopology(data, sessions, items, names) {
+    const sources = $("map-sources"), viewers = $("map-viewers");
+    sources.replaceChildren();
+    viewers.replaceChildren();
+    for (const row of [sources, viewers]) {
+      row.dataset.count = "0";
+      row.style.removeProperty("--map-columns");
+      row.style.removeProperty("--bus-width");
+    }
+    $("topology-map").dataset.online = String(!!data.gateway_online);
+    const gateway = $("map-gateway");
+    gateway.dataset.health = data.gateway_online ? "selected" : "unknown";
+    text("map-gateway-status", data.gateway_online ? "Шлюз на связи" : "Нет связи со шлюзом");
+    text("map-gateway-detail", data.gateway_online && data.delay_seconds != null
+      ? "Настроенная задержка · " + n(data.delay_seconds) + " с" : data.gateway_online ? "Публикация HLS" : "Замеры недоступны");
+    if (!data.gateway_online) {
+      sources.append(element("p", "topology-empty", "Нет актуальных данных об источниках"));
+      viewers.append(element("p", "topology-empty", "Сведения о сессиях недоступны"));
+      return;
+    }
+    const sourceSlots = new Set(names.keys());
+    // Selected sources and reserves are per channel. A slot may be both for
+    // different channels; this is never a global health or availability test.
+    const selected = new Map(), reserve = new Map(), unavailable = new Map();
+    for (const session of sessions) {
+      if (session.selected_cabinet != null) {
+        const slot = session.selected_cabinet;
+        sourceSlots.add(slot);
+        selected.set(slot, (selected.get(slot) || 0) + 1);
+      }
+      for (const source of session.sources || []) {
+        if (source.cabinet == null) continue;
+        sourceSlots.add(source.cabinet);
+        if (availableReserve(session, source)) {
+          reserve.set(source.cabinet, (reserve.get(source.cabinet) || 0) + 1);
+        } else if (source.cabinet !== session.selected_cabinet &&
+                   (source.fresh === false || source.guest_full === true)) {
+          unavailable.set(source.cabinet, (unavailable.get(source.cabinet) || 0) + 1);
+        }
+      }
+    }
+    for (const slot of [...sourceSlots].sort((a,b) => a-b)) {
+      const active = selected.get(slot) || 0, ready = reserve.get(slot) || 0, blocked = unavailable.get(slot) || 0;
+      const detail = [
+        active ? "Выбран · " + active + " сесс." : "",
+        ready ? "Резерв · " + ready + " сесс." : "",
+        blocked ? "Резерв недоступен · " + blocked + " сесс." : ""
+      ].filter(Boolean).join(" / ") || "Нет замера готовности";
+      const node = topologyNode("cloud", "CDN · " + (names.get(slot) || "Кабинет " + slot),
+        detail, active ? "selected" : ready ? "reserve" : blocked ? "unavailable" : "unknown");
+      node.dataset.slot = slot;
+      sources.append(node);
+    }
+    if (!sourceSlots.size)
+      sources.append(element("p", "topology-empty", "Нет данных о кабинетах CDN"));
+    const totals = new Map(), counters = new Map();
+    for (const {session} of items) totals.set(session.home_cabinet, (totals.get(session.home_cabinet) || 0) + 1);
+    for (const {session, device} of items) {
+      const home = session.home_cabinet;
+      const cabin = session.home_name || names.get(home) || "Кабинет " + home;
+      const index = (counters.get(home) || 0) + 1;
+      counters.set(home, index);
+      const identity = device?.name || (totals.get(home) > 1 ? cabin + " " + index : cabin);
+      const age = playlistAge(session);
+      const delayed = isOutputDelayed(session);
+      const node = topologyNode("tv", identity + (device?.identified ? "" : " (оценка)"),
+        (session.channel || "Канал неизвестен") + " · " +
+        (delayed ? "Задержка выдачи" : age !== null ? "Есть обновления HLS" : "Нет замера"),
+        delayed ? "delayed" : age !== null ? "selected" : "unknown");
+      viewers.append(node);
+    }
+    if (!items.length)
+      viewers.append(element("p", "topology-empty", "Нет сессий Multi-CDN. Обычные HLS-потоки показаны ниже."));
+    for (const row of [sources, viewers]) {
+      const count = row.querySelectorAll(".topology-node").length;
+      row.dataset.count = String(count);
+      if (count > 0 && count <= 5) {
+        row.style.setProperty("--map-columns", String(count));
+        row.style.setProperty("--bus-width", (100 * (count - 1) / count) + "%");
+      }
+    }
+  }
   function renderMultiCdn(data) {
     updatePreviewDetails(data);
     const card = $("cdn-pilot-panel");
@@ -284,10 +415,13 @@
       const devices = session.viewer_devices || [];
       return (devices.length ? devices : [null]).map(device => ({session, device}));
     });
+    renderTopology(data, sessions, items, names);
     const exact = items.length > 0 && items.every(item => item.device?.identified);
     const measuredCount = sessions.filter(session => playlistAge(session) !== null).length;
     const delayedCount = sessions.filter(isOutputDelayed).length;
     text("overview-viewers", data.gateway_online ? n(items.length) : "—");
+    text("map-viewer-count", !data.gateway_online ? "Multi-CDN: —" :
+      "Multi-CDN: " + n(items.length) + (items.length && !exact ? " (оценка)" : ""));
     text("overview-viewers-note", !data.gateway_online ? "Нет данных о просмотрах" :
       !items.length ? "Нет сессий Multi-CDN" : exact ? "Устройства определены" : "Количество оценочное");
     text("overview-delayed", data.gateway_online && (!sessions.length || measuredCount) ?
@@ -631,6 +765,8 @@
     text("side-state", data.connection_lost ? "Нет связи с админкой" :
       online ? "Сервер работает" : "Нет связи со шлюзом");
     $("side-dot").classList.toggle("off", !online);
+    $("header-dot").classList.toggle("off", !online);
+    text("header-state", data.connection_lost ? "Админка недоступна" : online ? "Шлюз на связи" : "Шлюз недоступен");
     badge("overall-status", data.connection_lost ? "● Нет связи с админкой" :
       online ? "● Шлюз на связи" : "● Шлюз недоступен", !online);
     badge("system-badge", online ? "● На связи" : "● Нет связи", !online);
@@ -657,8 +793,8 @@
     text("legend-covered", n(data.epg.covered));
     text("legend-missing", data.epg.covered === null ? "—" : n(Math.max(0, data.channels - data.epg.covered)));
     $("coverage-circle").style.background = percent === null
-      ? "conic-gradient(#3b4239 0% 100%)"
-      : "conic-gradient(#91ad82 0% " + percent + "%, #3b4239 " + percent + "% 100%)";
+      ? "conic-gradient(#364751 0% 100%)"
+      : "conic-gradient(#80c69e 0% " + percent + "%, #364751 " + percent + "% 100%)";
     text("status-gateway", online ? "Работает" : "Недоступен");
     text("status-limit", n(data.subscription_stream_limit ?? data.upstream_request_limit));
     text("status-delay", data.delay_seconds === null ? "—" : n(data.delay_seconds) + " с");
@@ -701,7 +837,7 @@
       return;
     }
     if (!streams.length) {
-      list.append(element("div", "empty-state", "Сейчас нет активных трансляций. Когда телевизор включит канал, он появится здесь."));
+      list.append(element("div", "empty-state", "Во входящих потоках нет отдельных записей. Сессии Multi-CDN показаны выше."));
       return;
     }
     streams.forEach(stream => {
