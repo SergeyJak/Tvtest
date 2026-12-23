@@ -321,7 +321,7 @@
             <div class="period-controls">
               <select id="incident-days" aria-label="Период ошибок"><option value="1">За 24 часа</option><option value="7" selected>За 7 дней</option><option value="30">За 30 дней</option></select>
               <select id="incident-filter" aria-label="Тип события">
-                <option value="all">Все события</option><option value="stream_stalled">Зависания</option>
+                <option value="no_start" selected>Без обычных запусков</option><option value="all">Все события</option><option value="start">Обычные запуски</option><option value="stream_stalled">Зависания</option>
                 <option value="stream_recovered">Восстановления</option>
                 <option value="upstream_error">Ошибки источника</option>
                 <option value="client_error">Ошибки проигрывателя</option>
@@ -352,7 +352,7 @@
             </div>
           </article>
           <p id="incident-action-status" class="incident-action-status" role="status" aria-live="polite"></p>
-          <p class="section-footnote">Экспорт включает все записи за выбранный период, не только 200 строк на экране. Очистка удаляет только журнал ошибок за всё время; история просмотров сохраняется. Новые события продолжат записываться.</p>
+          <p class="section-footnote">Экспорт учитывает выбранные период и фильтр, без ограничения в 200 строк. Для полной истории выбери «Все события». Очистка удаляет весь журнал событий, включая обычные запуски; история просмотров сохраняется. Новые события продолжат записываться.</p>
         </section>
 
         <section class="view" id="view-system" hidden>

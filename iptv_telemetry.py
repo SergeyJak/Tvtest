@@ -192,50 +192,55 @@ def query_viewing(path: Path, days: int = 7, slot: int = 0, channel: str = "",
         return empty
 
 
-def query_incidents(path: Path, days: int = 7, kind: str = "all") -> dict:
-    if days not in (1, 7, 30) or (kind != "all" and kind not in KINDS):
+def _incident_filter(days: int, kind: str) -> tuple[str, list]:
+    if days not in (1, 7, 30) or (kind not in ("all", "no_start", "start") and kind not in KINDS):
         raise ValueError("Unsupported incident filter")
-    empty = {"tracking_available": False, "days": days, "kind": kind,
-             "total": 0, "summary": {}, "events": []}
-    if not path.is_file():
-        return empty
-    cutoff = int(time.time()) - days * 86400
     where = "WHERE occurred_at >= ?"
-    values: list = [cutoff]
-    if kind != "all":
+    values: list = [int(time.time()) - days * 86400]
+    if kind == "no_start":
+        where += " AND NOT (kind = 'cdn_decision' AND detail = 'START')"
+    elif kind == "start":
+        where += " AND kind = 'cdn_decision' AND detail = 'START'"
+    elif kind != "all":
         where += " AND kind = ?"
         values.append(kind)
+    return where, values
+
+
+def query_incidents(path: Path, days: int = 7, kind: str = "all") -> dict:
+    where, values = _incident_filter(days, kind)
+    empty = {"tracking_available": False, "days": days, "kind": kind,
+             "total": 0, "start_total": 0, "summary": {}, "events": []}
+    if not path.is_file():
+        return empty
+    cutoff = values[0]
     try:
         with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=3) as db:
             db.row_factory = sqlite3.Row
             # Summary cards describe the entire selected period, independently
             # of the event-kind table filter.
-            summary = {row["kind"]: row["count"] for row in db.execute(
-                "SELECT kind, COUNT(*) AS count FROM incidents "
-                "WHERE occurred_at >= ? GROUP BY kind", (cutoff,))}
+            summaries = list(db.execute(
+                "SELECT kind, COUNT(*) AS count, "
+                "SUM(CASE WHEN kind = 'cdn_decision' AND detail = 'START' THEN 1 ELSE 0 END) AS starts "
+                "FROM incidents WHERE occurred_at >= ? GROUP BY kind", (cutoff,)))
+            summary = {row["kind"]: row["count"] for row in summaries}
+            start_total = sum(row["starts"] for row in summaries)
             filtered_total = db.execute(
                 f"SELECT COUNT(*) FROM incidents {where}", values).fetchone()[0]
             events = [incident_row(row) for row in db.execute(
                 f"""SELECT *
                     FROM incidents {where} ORDER BY occurred_at DESC, id DESC LIMIT 200""", values)]
             return {"tracking_available": True, "days": days, "kind": kind,
-                    "total": filtered_total, "summary": summary, "events": events}
+                    "total": filtered_total, "start_total": start_total, "summary": summary, "events": events}
     except sqlite3.Error:
         return empty
 
 
 def export_incident_rows(path: Path, days: int = 7, kind: str = "all"):
     """Iterate all matching incidents, not only 200 shown in the admin UI."""
-    if days not in (1, 7, 30) or (kind != "all" and kind not in KINDS):
-        raise ValueError("Unsupported incident filter")
+    where, params = _incident_filter(days, kind)
     if not path.is_file():
         return
-    cutoff = int(time.time()) - days * 86400
-    where = "WHERE occurred_at >= ?"
-    params: list = [cutoff]
-    if kind != "all":
-        where += " AND kind = ?"
-        params.append(kind)
     try:
         with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=5) as db:
             db.row_factory = sqlite3.Row

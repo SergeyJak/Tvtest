@@ -56,6 +56,45 @@ class HistoryUiTests(unittest.TestCase):
             expect(live).to_be_empty()
             browser.close()
 
+    def test_incident_view_excludes_normal_starts_and_explains_source_errors(self):
+        fixture = test_admin.AdminTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        cid = channels_from_text(test_admin.PLAYLIST)[0].id
+        store = Telemetry(fixture.state.telemetry_db)
+        self.addCleanup(store.close)
+        store.incident(cid, "cdn_decision", "START")
+        store.incident(cid, "upstream_error", "MANIFEST_HTTP_503", diagnostics={
+            "buffer_state": "READY", "seconds_since_segment_download": 20,
+            "effective_buffer_delay_seconds": 30})
+        store.incident(cid, "upstream_error", "MANIFEST_ConnectionResetError")
+        store.flush()
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=shutil.which("chromium") or shutil.which("google-chrome"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(fixture.url + "/admin/")
+            page.locator("#password").fill(fixture.pwd)
+            page.locator("#login-button").click()
+            page.locator('[data-target="incidents"]').click()
+            table = page.locator("#incident-table")
+            expect(page.locator("#incident-filter")).to_have_value("no_start")
+            expect(table.locator("tr")).to_have_count(2)
+            expect(page.locator("#incident-total")).to_contain_text("1 обычный запуск скрыт")
+            expect(table).to_contain_text("HTTP 503")
+            expect(table).to_contain_text("Плейлист источника временно недоступен")
+            expect(table).to_contain_text("Буфер источника готов")
+            expect(table).to_contain_text("Последний сегмент загружен 20 с назад")
+            expect(table).to_contain_text("Соединение было сброшено")
+            expect(table).not_to_contain_text("START")
+            page.locator("#incident-filter").select_option("all")
+            expect(table.locator("tr")).to_have_count(3)
+            expect(table).to_contain_text("Запуск канала")
+            page.locator("#incident-filter").select_option("start")
+            expect(table.locator("tr")).to_have_count(1)
+            expect(table).not_to_contain_text("HTTP 503")
+            self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+            browser.close()
+
     def test_history_selection_and_event_pagination(self):
         fixture = test_admin.AdminTests()
         fixture.setUp()

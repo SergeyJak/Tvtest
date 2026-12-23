@@ -512,6 +512,31 @@ class AdminTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_incident_start_filter_keeps_errors_recoveries_and_switches(self):
+        store = Telemetry(self.state.telemetry_db)
+        try:
+            cid = admin.channels_from_text(PLAYLIST)[0].id
+            events = [("cdn_decision", "START"), ("cdn_decision", "FAILOVER"),
+                      ("upstream_error", "MANIFEST_HTTP_503"), ("stream_recovered", "RESTORED"),
+                      ("startup_timeout", "START_TIMEOUT")]
+            for kind, detail in events:
+                store.incident(cid, kind, detail)
+            store.flush()
+            self.login().close()
+            for filt, expected in (("no_start", events[1:]), ("start", events[:1]), ("all", events)):
+                with self.subTest(filt=filt):
+                    with self.request(f"/admin/api/incidents?days=7&kind={filt}") as response:
+                        data = json.load(response)
+                    self.assertEqual(data["total"], len(expected))
+                    self.assertEqual(data["start_total"], 1)
+                    self.assertEqual(data["summary"]["cdn_decision"], 2)
+                    self.assertCountEqual([(e["kind"],e["detail"]) for e in data["events"]], expected)
+                    with self.request(f"/admin/api/incidents/export?days=7&kind={filt}") as response:
+                        rows = list(csv.DictReader(io.StringIO(response.read().decode("utf-8-sig"))))
+                    self.assertCountEqual([(e["event"],e["detail"]) for e in rows], expected)
+        finally:
+            store.close()
+
     def test_clear_incidents_only_after_confirmation_preserves_viewing_history(self):
         store = Telemetry(self.state.telemetry_db)
         try:
