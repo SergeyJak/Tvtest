@@ -1179,7 +1179,7 @@
     }
     for (const event of page?.rows || []) {
       const item = element("div", "history-event-row");
-      const kind = incidentLabels[event.kind] || [event.kind, "neutral"];
+      const kind = incidentType(event);
       item.append(element("time", "", new Date(event.occurred_at * 1000).toLocaleString("ru-RU")),
         element("span", "incident-type " + kind[1], kind[0]),
         element("span", "incident-details", incidentDetail(event)),
@@ -1277,10 +1277,40 @@
     upstream_error:["Ошибка источника", "danger"], client_error:["Ошибка клиента", "warning"],
     startup_timeout:["Таймаут запуска", "warning"], segment_slow:["Медленный сегмент", "warning"]
   };
+  function incidentType(row) {
+    if (row.kind === "cdn_decision" && row.detail === "START") return ["Запуск канала", "neutral"];
+    return incidentLabels[row.kind] || [row.kind, "neutral"];
+  }
+  function upstreamExplanation(detail) {
+    const match = /^(MANIFEST|SEGMENT|SOURCE_REFRESH)_(HTTP_(\d{3})|[A-Za-z_]+)$/.exec(detail || "");
+    if (!match) return [];
+    const [, stage, reason, code] = match;
+    const target = {MANIFEST:"Плейлист источника", SEGMENT:"Видео-сегмент", SOURCE_REFRESH:"Обновление адреса источника"}[stage];
+    const http = {"401":"отказ авторизации", "403":"доступ запрещён", "404":"ресурс не найден или истёк", "429":"ограничение частоты запросов", "500":"внутренняя ошибка источника", "502":"ошибка вышестоящего сервера", "503":"временно недоступен", "504":"истёк срок ответа вышестоящего сервера"};
+    const network = {ConnectionResetError:"Соединение было сброшено", NETWORK_ERROR:"Сетевая ошибка (точная причина неизвестна)", TIMEOUT:"Истёк срок ожидания ответа", INCOMPLETE_READ:"Получен неполный ответ", RemoteDisconnected:"Удалённая сторона закрыла соединение"};
+    const explanation = code ? target + (code === "503" && stage !== "SOURCE_REFRESH" ? " временно недоступен" : http[code] ? ": " + http[code] : ": ошибка") + " (HTTP " + code + ")"
+      : network[reason] ? target + ": " + network[reason] : null;
+    const parts = explanation ? [explanation] : [];
+    // Describe the existing recovery policy, not an action that this row proves occurred.
+    if (stage === "MANIFEST" && (["500","502","503","504","401"].includes(code) || network[reason])) {
+      parts.push("Политика: повтор запроса, пауза до 6 с при серии ошибок" +
+        (["500","502","503","504","401"].includes(code) ? "; при повторе проверяется адрес источника (не чаще раза в 20 с)" : ""));
+    } else if (stage === "MANIFEST" && code === "404") {
+      parts.push("Политика: проверка актуальности адреса с ограничением частоты");
+    }
+    return parts;
+  }
   function incidentDetail(row) {
     const d = row.diagnostics;
     const parts = [row.detail || "—"];
-    if (!d) return parts[0];
+    if (row.kind === "upstream_error") parts.push(...upstreamExplanation(row.detail));
+    if (!d) return parts.join(" · ");
+    if (row.kind === "upstream_error") {
+      if (d.buffer_state === "READY") parts.push("Буфер источника готов (не подтверждает картинку на ТВ)");
+      else if (d.buffer_state === "WAITING_FOR_VIDEO") parts.push("Источник ожидает видео");
+      else if (d.buffer_state === "WARMING_OR_REBUILDING_BUFFER") parts.push("Буфер источника набирается");
+      if (d.seconds_since_segment_download != null) parts.push("Последний сегмент загружен " + d.seconds_since_segment_download + " с назад");
+    }
     if (d.active) parts.push("Занято " + d.active.length + " из " + d.max_streams);
     if (d.client) parts.push("Клиент " + d.client);
     if (row.kind === "cdn_probe_rotated") {
@@ -1331,7 +1361,7 @@
     }
   }
   async function clearIncidents() {
-    const confirmText = "Удалить ВСЕ накопленные ошибки и зависания без возможности восстановления?\n" +
+    const confirmText = "Удалить ВЕСЬ журнал событий, включая обычные запуски, без возможности восстановления?\n" +
       "История просмотров останется. Рекомендуем сначала экспортировать CSV.";
     if (!window.confirm(confirmText)) return;
     const button = $("incident-clear");
@@ -1363,7 +1393,9 @@
       text("incident-upstream", n(data.summary.upstream_error || 0));
       text("incident-client", n((data.summary.client_error || 0) + (data.summary.startup_timeout || 0)));
       text("incident-slow", n(data.summary.segment_slow || 0));
-      text("incident-total", n(data.total) + " событий");
+      const hiddenStarts = kind === "no_start" && data.start_total > 0
+        ? " · " + (data.start_total === 1 ? "1 обычный запуск скрыт" : "Скрыто обычных запусков: " + n(data.start_total)) : "";
+      text("incident-total", n(data.total) + " событий" + hiddenStarts);
       $("incident-notice").textContent = data.recording_active
         ? "Журнал собирается автоматически. «Зависание» означает отсутствие новых сегментов у источника, а не гарантированную остановку изображения на ТВ."
         : "Учёт событий на IPTV-шлюзе пока выключен. Для сбора добавь --telemetry-db в его ExecStart.";
@@ -1380,7 +1412,7 @@
         tr.append(element("td", "", localTime(row.occurred_at)));
         tr.append(element("td", "", row.channel_name));
         const type = document.createElement("td");
-        const info = incidentLabels[row.kind] || [row.kind, "neutral"];
+        const info = incidentType(row);
         type.append(element("span", "incident-type " + info[1], info[0]));
         tr.append(type);
         tr.append(element("td", "incident-details", incidentDetail(row)));

@@ -53,6 +53,44 @@ class GatewayTests(unittest.TestCase):
             on_recovery = gateway.published()[-1][0]
         self.assertGreaterEqual(on_recovery, during_stall)
 
+    def test_twenty_second_manifest_502_503_burst_keeps_buffered_video_advancing(self):
+        # Reproduce the observed upstream error burst with an unchanged source URL.
+        url = "http://upstream.test/stream.m3u8"
+        events = []
+        gateway = g.Gateway(url, delay=40, source_refresher=lambda: url,
+                            on_event=lambda *event: events.append(event))
+        for seq in range(100, 112):
+            gateway.cache[seq] = (10, bytes([seq]))
+            gateway.total_bytes += 1
+        gateway.latest = 111
+        clock = [100.0]
+        manifest = ("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:112\n"
+                    "#EXTINF:10,\n112.ts\n#EXTINF:10,\n113.ts\n")
+        failure = lambda code: urllib.error.HTTPError(url, code, "upstream", None, None)
+        with patch.object(g.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(g, "media_manifest", side_effect=[failure(502), failure(503),
+                 failure(503), failure(503), (manifest, url), ConnectionResetError()]) as fetch, \
+             patch.object(g, "fetch_segment", return_value=b"new"):
+            self.assertEqual(gateway.published()[-1][0], 107)
+            for t, expected in ((101, 107), (103, 107), (105, 107), (110, 108), (120, 109)):
+                clock[0] = t
+                gateway.cycle()
+                self.assertEqual(gateway.published()[-1][0], expected)
+                self.assertEqual(gateway.source_diagnostics()["buffer_state"], "READY")
+            self.assertEqual(gateway.last_error, None)
+            self.assertEqual(gateway.manifest_failure_streak, 0)
+            self.assertEqual(gateway.source_refresh_attempts, 1)
+            self.assertEqual(gateway.source_changes, 0)
+            self.assertEqual(gateway.segment(109), bytes([109]))
+            self.assertEqual(gateway.segment(112), b"new")
+            clock[0] = 130
+            gateway.cycle()
+            self.assertEqual(gateway.published()[-1][0], 110)
+            self.assertEqual(gateway.last_error, "MANIFEST_ConnectionResetError")
+            self.assertEqual(fetch.call_count, 6)
+        self.assertEqual([event[1] for event in events if event[0] == "upstream_error"],
+                         ["MANIFEST_HTTP_502"] + ["MANIFEST_HTTP_503"] * 3 + ["MANIFEST_ConnectionResetError"])
+
     def test_adaptive_reserve_anchor_extends_time_not_memory_budget(self):
         gateway = g.Gateway('http://upstream.test', delay=30, max_bytes=40,
                             verify_sequence_restarts=True)
