@@ -10,6 +10,17 @@
   <script src="/admin/app.js" defer></script>
 </head>
 <body>
+  <svg class="console-symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
+<symbol id="home" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8v9h-6v-6H9v6H3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+<symbol id="cloud" viewBox="0 0 24 24"><path d="M6.5 18a4.5 4.5 0 0 1-.6-9 6.5 6.5 0 0 1 12-1.6 5.3 5.3 0 0 1-.4 10.6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m9 12 3-2 3 2m-3-2v5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="14" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M7 6.5h2m4 0h4M7 17.5h2m4 0h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="tv" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 17v4m-5 0h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="chart" viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l4-5 4 3 6-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="list" viewBox="0 0 24 24"><path d="M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+<symbol id="calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 3v4m10-4v4M3 10h18m-14 4h3m4 0h3m-10 4h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+<symbol id="history" viewBox="0 0 24 24"><path d="M4 10A8.5 8.5 0 1 1 5 17M4 4v6h6M12 7v5l4 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="alert" viewBox="0 0 24 24"><path d="m12 3 10 18H2zM12 9v5m0 3v.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="settings" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-7 0v6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol></defs></svg>
   <section class="auth-screen" id="login-screen" hidden>
     <div class="auth-glow"></div>
     <form class="auth-card" id="login-form">
@@ -26,26 +37,31 @@
   </section>
 
   <div class="layout" id="app" hidden>
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brandmark">H<span>·</span></div>
-        <div><strong>HeySmart TV</strong><small>ПАНЕЛЬ УПРАВЛЕНИЯ</small></div>
+    <header class="console-banner">
+      <div class="brand"><div class="brandmark">H</div><div><strong>HeySmart <span>TV</span></strong><small>STREAM GATEWAY · CONTROL CENTER</small></div></div>
+      <div class="console-actions">
+        <span class="console-live"><span class="live-dot off" id="header-dot"></span><span id="header-state">Проверка соединения</span></span>
+        <button class="icon-button" type="button" id="refresh-button" title="Обновить показатели" aria-label="Обновить показатели">↻ <span>Обновить</span></button>
+        <button type="button" class="logout" id="logout-button">Выход</button>
       </div>
-      <div class="side-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+    </header>
+    <aside class="sidebar">
       <nav class="side-nav" aria-label="Навигация">
-        <button type="button" class="nav-button active" data-target="overview"><span class="nav-icon">◈</span> Обзор</button>
-        <button type="button" class="nav-button" data-target="stability"><span class="nav-icon">∿</span> Стабильность</button>
-        <button type="button" class="nav-button" data-target="cdn"><span class="nav-icon">◎</span> CDN-монитор</button>
-        <button type="button" class="nav-button" data-target="channels"><span class="nav-icon">▤</span> Каналы</button>
-        <button type="button" class="nav-button" data-target="epg"><span class="nav-icon">▦</span> Телепрограмма</button>
-        <button type="button" class="nav-button" data-target="tv"><span class="nav-icon">▧</span> Кабинеты ТВ</button>
-        <button type="button" class="nav-button" data-target="history"><span class="nav-icon">◷</span> Просмотры</button>
-        <button type="button" class="nav-button" data-target="incidents"><span class="nav-icon">⚠</span> Ошибки и зависания</button>
-        <button type="button" class="nav-button" data-target="system"><span class="nav-icon">⌘</span> Диагностика</button>
+        <div class="side-label">МОНИТОРИНГ</div>
+        <button type="button" class="nav-button active" data-target="overview"><svg class="nav-icon" aria-hidden="true"><use href="#home"/></svg> Обзор сервера</button>
+        <button type="button" class="nav-button" data-target="cdn"><svg class="nav-icon" aria-hidden="true"><use href="#cloud"/></svg> CDN-монитор</button>
+        <button type="button" class="nav-button" data-target="tv"><svg class="nav-icon" aria-hidden="true"><use href="#tv"/></svg> Кабинеты ТВ</button>
+        <button type="button" class="nav-button" data-target="stability"><svg class="nav-icon" aria-hidden="true"><use href="#chart"/></svg> Стабильность</button>
+        <button type="button" class="nav-button" data-target="incidents"><svg class="nav-icon" aria-hidden="true"><use href="#alert"/></svg> Ошибки и зависания</button>
+        <div class="side-label">КАТАЛОГ</div>
+        <button type="button" class="nav-button" data-target="channels"><svg class="nav-icon" aria-hidden="true"><use href="#list"/></svg> Все каналы</button>
+        <button type="button" class="nav-button" data-target="epg"><svg class="nav-icon" aria-hidden="true"><use href="#calendar"/></svg> Телепрограмма</button>
+        <button type="button" class="nav-button" data-target="history"><svg class="nav-icon" aria-hidden="true"><use href="#history"/></svg> История просмотров</button>
+        <div class="side-label">СИСТЕМА</div>
+        <button type="button" class="nav-button" data-target="system"><svg class="nav-icon" aria-hidden="true"><use href="#settings"/></svg> Диагностика</button>
       </nav>
       <div class="sidebar-bottom">
         <div class="side-server"><span class="live-dot" id="side-dot"></span><div><strong id="side-state">Проверка соединения</strong><small>tv.heysmart.lv</small></div></div>
-        <button type="button" class="logout" id="logout-button">Выйти <span>↗</span></button>
       </div>
     </aside>
 
@@ -54,28 +70,32 @@
         <div class="breadcrumbs">HEYSMART <span>/</span> TV <span>/</span> <strong id="crumb">ОБЗОР</strong></div>
         <div class="top-actions">
           <span class="updated" id="last-updated">Получаем данные…</span>
-          <button class="icon-button" type="button" id="refresh-button" title="Обновить показатели" aria-label="Обновить показатели">↻</button>
-          <span class="avatar" title="Администратор">S</span>
+          <span class="console-strip-caption">Обновление каждые 15 с</span>
         </div>
       </header>
 
       <div class="content">
         <p id="connection-error" class="connection-error" role="alert" hidden></p>
         <section class="view" id="view-overview">
-          <header class="overview-heading">
-            <div><p class="overview-kicker">HEYSMART TV / МОНИТОРИНГ</p><h1>Прямой эфир</h1>
-              <p class="overview-intro">Кто смотрит и где поток требует внимания</p></div>
-            <span class="status-pill" id="overall-status">Проверка…</span>
-          </header>
-
-          <div class="overview-strip" aria-label="Сводка эфира">
-            <div class="overview-stat"><span>Телевизоры Multi-CDN</span><strong id="overview-viewers">—</strong><small id="overview-viewers-note">Ожидаем данные</small></div>
-            <button type="button" class="overview-stat overview-alert" id="overview-alert" data-go="incidents">
-              <span>Задержка выдачи <span aria-hidden="true">↗</span></span><strong id="overview-delayed">—</strong><small id="overview-delayed-note">Плейлист без обновления ≥ 18 с</small></button>
-            <div class="overview-stat overview-capacity"><span>Входящие потоки</span><strong id="overview-input-load">—</strong>
-              <progress id="overview-input-meter" aria-label="Занятость входящих потоков" max="1" value="0" hidden></progress>
-              <small>HTTP: <span id="metric-streams">—</span><span id="metric-capacity"></span> · В очереди: <span id="metric-queue">—</span></small></div>
-          </div>
+          <div class="overview-console">
+          <div class="overview-main">
+          <article class="panel topology-panel" id="topology-map">
+            <div class="panel-heading"><h2>Карта подключений</h2><span class="resource-refresh">Сессии Multi-CDN</span></div>
+            <header class="overview-heading">
+              <div><h1>Потоки телевидения</h1><p class="overview-intro">Источники, шлюз и подключённые телевизоры</p></div>
+              <div class="topology-badges"><span class="status-pill" id="overall-status">Проверка…</span><span class="count-chip" id="map-viewer-count">Просмотры: —</span></div>
+            </header>
+            <div class="topology-label">ИСТОЧНИКИ CDN</div>
+            <div class="topology-row topology-sources" id="map-sources"><p class="topology-empty">Ожидаем данные…</p></div>
+            <div class="topology-wire" aria-hidden="true"></div>
+            <div class="topology-node topology-gateway" id="map-gateway" data-health="unknown">
+              <span class="topology-icon"><svg aria-hidden="true"><use href="#server"/></svg></span>
+              <div><strong>HeySmart Gateway</strong><small id="map-gateway-status">Проверка соединения</small><small id="map-gateway-detail">—</small></div>
+            </div>
+            <div class="topology-wire topology-wire-down"><span class="topology-label">ТЕЛЕВИЗОРЫ MULTI-CDN</span></div>
+            <div class="topology-row topology-viewers" id="map-viewers"><p class="topology-empty">Ожидаем данные…</p></div>
+            <div class="topology-legend"><span><i class="map-line selected"></i> Выбран / сессия</span><span><i class="map-line reserve"></i> Свежий доступный резерв</span><span><i class="map-line idle"></i> Без замера</span><span><i class="map-line warning"></i> Задержка / резерв недоступен</span><button type="button" class="text-link" data-go="cdn">CDN-монитор ↗</button></div>
+          </article>
 
           <article class="panel cdn-panel overview-viewers" id="cdn-pilot-panel" hidden>
             <div class="panel-heading"><div><h2>Сейчас смотрят</h2><p id="viewer-summary" class="cdn-source-note"></p></div><span class="resource-refresh" id="cdn-viewer-count"></span></div>
@@ -105,13 +125,26 @@
             <article class="panel compact-panel"><div class="panel-heading"><div><div class="eyebrow">EPG FILE</div><h2>Обновление программы</h2></div></div><div class="line-stat"><span>Последняя сборка</span><strong id="status-epg-date">—</strong></div><div class="line-stat"><span>Размер XMLTV</span><strong id="status-epg-size">—</strong></div><div class="line-stat"><span>Обработка</span><strong id="status-epg-state">—</strong></div></article>
           </div>
 
+          <div class="overview-footnotes" aria-label="Каталог и телепрограмма">
+            <article class="metric"><div class="metric-top">Каналы <span>▤</span></div><div class="metric-number" id="metric-channels">—</div><div class="metric-caption">В текущем плейлисте</div></article>
+            <article class="metric"><div class="metric-top">EPG покрытие <span>▦</span></div><div class="metric-number" id="metric-coverage">—</div><div class="metric-caption" id="metric-coverage-sub">Получаем телепрограмму</div></article>
+            <article class="metric"><div class="metric-top">Телепрограмма <span>≋</span></div><div class="metric-number" id="metric-programmes">—</div><div class="metric-caption">Передач в XMLTV</div></article>
+          </div>
+          </div>
+          <aside class="overview-side" aria-label="Состояние системы">
           <div class="resource-grid" aria-label="Нагрузка VPS и IPTV">
             <article class="panel resource-panel">
-              <div class="panel-heading"><div><div class="eyebrow">VPS / HARDWARE</div><h2>Ресурсы сервера</h2></div><span class="resource-refresh">Обновление каждые 15 с</span></div>
+              <div class="panel-heading"><div><div class="eyebrow">VPS / HARDWARE</div><h2>Состояние системы</h2></div><span class="resource-refresh">Обновление каждые 15 с</span></div>
+              <div class="console-network"><h3>Сетевой трафик</h3><div class="line-stat"><span>↓ Вход</span><strong id="vps-rx">—</strong></div><div class="line-stat"><span>↑ Выход</span><strong id="vps-tx">—</strong></div></div>
               <div class="resource-meter"><div class="resource-label"><span>CPU</span><strong id="vps-cpu">Сбор данных…</strong></div><div class="resource-track"><div class="resource-fill" id="vps-cpu-bar"></div></div></div>
+              <div id="cpu-history" class="cpu-history" data-samples="0" role="img" aria-label="График CPU: нет замеров">
+                <div class="cpu-chart-label"><span>CPU · последние замеры</span><span>100%</span></div>
+                <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="" vector-effect="non-scaling-stroke" /><circle cx="50" cy="50" r="2" fill="#86d3ec" hidden/></svg>
+                <div class="cpu-chart-label"><span id="cpu-history-note">Нет замеров</span><span>0%</span></div>
+              </div>
               <div class="resource-meter"><div class="resource-label"><span>RAM</span><strong id="vps-ram">—</strong></div><div class="resource-track"><div class="resource-fill" id="vps-ram-bar"></div></div><div class="resource-note" id="vps-ram-detail">—</div></div>
               <div class="resource-meter"><div class="resource-label"><span>Диск</span><strong id="vps-disk">—</strong></div><div class="resource-track"><div class="resource-fill" id="vps-disk-bar"></div></div><div class="resource-note" id="vps-disk-detail">—</div></div>
-              <div class="resource-foot"><span>Load 1 мин: <strong id="vps-load">—</strong></span><span>Сеть ↓ <strong id="vps-rx">—</strong> / ↑ <strong id="vps-tx">—</strong></span></div>
+              <div class="resource-foot"><span>Load 1 мин: <strong id="vps-load">—</strong></span></div>
             </article>
             <article class="panel resource-panel">
               <div class="panel-heading"><div><div class="eyebrow">IPTV / PROCESS</div><h2>Нагрузка ТВ-сервиса</h2></div><span class="resource-refresh" id="service-health">Проверка…</span></div>
@@ -122,11 +155,15 @@
               <div class="resource-cabins" id="service-cabins" aria-label="Использование кабинетов"></div>
             </article>
           </div>
-
-          <div class="overview-footnotes" aria-label="Каталог и телепрограмма">
-            <article class="metric"><div class="metric-top">Каналы <span>▤</span></div><div class="metric-number" id="metric-channels">—</div><div class="metric-caption">В текущем плейлисте</div></article>
-            <article class="metric"><div class="metric-top">EPG покрытие <span>▦</span></div><div class="metric-number" id="metric-coverage">—</div><div class="metric-caption" id="metric-coverage-sub">Получаем телепрограмму</div></article>
-            <article class="metric"><div class="metric-top">Телепрограмма <span>≋</span></div><div class="metric-number" id="metric-programmes">—</div><div class="metric-caption">Передач в XMLTV</div></article>
+          <div class="overview-strip" aria-label="Сводка эфира">
+            <div class="overview-stat"><span>Телевизоры Multi-CDN</span><strong id="overview-viewers">—</strong><small id="overview-viewers-note">Ожидаем данные</small></div>
+            <button type="button" class="overview-stat overview-alert" id="overview-alert" data-go="incidents">
+              <span>Задержка выдачи <span aria-hidden="true">↗</span></span><strong id="overview-delayed">—</strong><small id="overview-delayed-note">Плейлист без обновления ≥ 18 с</small></button>
+            <div class="overview-stat overview-capacity"><span>Входящие потоки</span><strong id="overview-input-load">—</strong>
+              <progress id="overview-input-meter" aria-label="Занятость входящих потоков" max="1" value="0" hidden></progress>
+              <small>HTTP: <span id="metric-streams">—</span><span id="metric-capacity"></span> · В очереди: <span id="metric-queue">—</span></small></div>
+          </div>
+          </aside>
           </div>
         </section>
 

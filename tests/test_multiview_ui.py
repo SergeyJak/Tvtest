@@ -34,11 +34,13 @@ class MultiViewUiTests(unittest.TestCase):
             page.on("pageerror", lambda error: errors.append(str(error)))
             with page.expect_response("**/admin/api/session"):
                 page.goto(f"http://127.0.0.1:{server.server_port}/admin/")
-            expect(page.locator("body")).to_have_css("background-color", "rgb(21, 23, 22)")
+            expect(page.locator("body")).to_have_css("background-color", "rgb(27, 38, 47)")
             page.locator("#password").fill(state.password)
             page.locator("#login-button").click()
             expect(page.locator("#app")).to_be_visible()
             expect(page.locator("#overall-status")).to_contain_text("Шлюз")
+            expect(page.locator("#topology-map")).to_be_visible()
+            expect(page.locator(".nav-button.active")).to_have_css("background-image", "linear-gradient(rgb(82, 126, 152), rgb(49, 91, 118) 55%, rgb(38, 83, 109))")
             for width in (1140, 768, 390, 320):
                 page.set_viewport_size({"width": width, "height": 830})
                 for name in views:
@@ -46,7 +48,7 @@ class MultiViewUiTests(unittest.TestCase):
                         page.locator(f".nav-button[data-target='{name}']").click()
                         view = page.locator(f"#view-{name}")
                         expect(view).to_be_visible()
-                        expect(page.locator(".workspace")).to_have_css("background-color", "rgb(21, 23, 22)")
+                        expect(page.locator(".workspace")).to_have_css("background-color", "rgb(27, 38, 47)")
                         self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
                                         f"{name} overflows at {width}px")
                         bounds = view.locator("h1").bounding_box()
@@ -69,9 +71,11 @@ class MultiViewUiTests(unittest.TestCase):
         data.update(gateway_online=True, channels=2774, active_streams=2, max_streams=7,
                     upstream_requests_active=3, upstream_request_limit=7, upstream_requests_waiting=2)
         send_overview = {"status": 200}
+        data["resources"] = {"sampled_at": 1000, "vps": {"cpu_percent": 20, "cores": 4,
+                             "rx_bytes_per_second": 1024, "tx_bytes_per_second": 2048}}
         data["multi_cdn"] = [
             {"home_cabinet": 1, "selected_cabinet": 1, "channel": "Bridge Hits HD", "tuned": True,
-             "last_playlist_progress_seconds": 94, "sources": [{"cabinet": 1, "fresh": True}],
+             "last_playlist_progress_seconds": 94, "sources": [{"cabinet": 1, "fresh": True}, {"cabinet": 2, "fresh": True, "guest_full": False}, {"cabinet": 4, "fresh": True, "guest_full": True}, {"cabinet": 5, "fresh": True}],
              "viewer_devices": [{"name": "Кристина", "identified": True}, {"name": "Второй ТВ", "identified": True}]},
             {"home_cabinet": 2, "selected_cabinet": 2, "channel": "Первый канал", "tuned": True,
              "last_playlist_progress_seconds": 4, "sources": [{"cabinet": 2, "fresh": True}]},
@@ -95,6 +99,21 @@ class MultiViewUiTests(unittest.TestCase):
             expect(page.get_by_text("Плейлист обновляется", exact=True)).to_have_count(1)
             expect(page.get_by_text("Нет замера", exact=True)).to_have_count(1)
             expect(page.locator("#overview-viewers")).to_have_text("4")
+            expect(page.locator("#map-sources [data-slot='1']")).to_contain_text("Выбран")
+            expect(page.locator("#map-sources [data-slot='2']")).to_contain_text("Резерв")
+            expect(page.locator("#map-sources [data-slot='4']")).to_have_attribute("data-health", "unavailable")
+            expect(page.locator("#map-sources [data-slot='5']")).to_have_attribute("data-health", "unknown")
+            expect(page.locator("#map-viewers .topology-node")).to_have_count(4)
+            expect(page.locator("#map-viewers [data-health='delayed']")).to_have_count(2)
+            expect(page.locator("#map-viewers [data-health='unknown']")).to_have_count(1)
+            expect(page.locator("#cpu-history")).to_have_attribute("data-samples", "1")
+            data["resources"]["sampled_at"] = 1015
+            data["resources"]["vps"]["cpu_percent"] = 45
+            page.locator("#refresh-button").click()
+            expect(page.locator("#cpu-history")).to_have_attribute("data-samples", "2")
+            expect(page.locator("#cpu-history polyline")).to_have_attribute("points", "0,80 100,55")
+            page.locator("#refresh-button").click()
+            expect(page.locator("#cpu-history")).to_have_attribute("data-samples", "2")
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             self.assertLess(page.locator("#cdn-pilot-panel").bounding_box()["y"],
                             page.locator("#metric-channels").bounding_box()["y"])
@@ -125,6 +144,10 @@ class MultiViewUiTests(unittest.TestCase):
             expect(page.locator("#metric-queue")).to_have_text("—")
             expect(page.locator("#metric-capacity")).to_have_text("")
             expect(page.get_by_text("Текущие просмотры неизвестны", exact=True)).to_be_visible()
+            expect(page.locator("#map-gateway")).to_contain_text("Нет связи")
+            expect(page.locator("#map-viewers .topology-node")).to_have_count(0)
+            expect(page.locator("#map-sources .topology-node")).to_have_count(0)
+            expect(page.locator("#cpu-history")).to_have_attribute("data-samples", "0")
             page.set_viewport_size({"width": 320, "height": 780})
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             self.assertEqual(errors, [])
