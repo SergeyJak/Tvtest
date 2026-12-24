@@ -260,7 +260,7 @@ class MultiGateway:
                           poll=self.poll, max_bytes=self.cache_mib * 1048576,
                           source_refresher=refresh, upstream_slots=self.upstream_slots,
                           startup_reserve=None if pinned else self.startup_reserve,
-                          fast_start=not pinned,
+                          fast_start=not pinned, standby=standby,
                           require_startup_reserve=self.require_startup_reserve,
                           on_event=record_event if self.telemetry else None)
         gateway.verify_sequence_restarts = verify_sequence_restarts
@@ -290,6 +290,7 @@ class MultiGateway:
                     stream.pinned = True
                 if not standby:
                     stream.standby = False  # Real viewers take precedence.
+                    stream.gateway.standby = False
                 return stream
             self.sweep_locked()
             slots = self.session_slots

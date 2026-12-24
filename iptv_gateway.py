@@ -18,8 +18,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from collections import Counter, OrderedDict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
@@ -142,6 +144,99 @@ class _WorkerStopped(Exception):
     pass
 
 
+class _ProviderCooldown(Exception):
+    """A queued manifest was deferred locally, not an upstream failure."""
+
+
+@dataclass
+class _RateLimitWindow:
+    deadline: float
+    next_probe: float = 0.0
+    first_probe: bool = True
+    waiting: OrderedDict = field(default_factory=OrderedDict)
+
+
+class ManifestRateLimits:
+    """Share provider-origin retry windows across worker lifetimes/cabinets.
+
+    A 429 may be an account **or** IP limit. Never pause unrelated healthy
+    foreground traffic: only failed, cold or speculative workers participate.
+    After a cooldown, space their new attempts instead of a synchronized burst.
+    """
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.windows = {}  # origin -> _RateLimitWindow
+
+    @staticmethod
+    def origin(url):
+        parsed = urllib.parse.urlsplit(url)
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            port = None
+        return parsed.scheme, parsed.hostname, port
+
+    def defer(self, url, until, now):
+        origin = self.origin(url)
+        with self.lock:
+            # Keep memory bounded by recent limits, with no URL path/credentials.
+            self.windows = {key: value for key, value in self.windows.items()
+                            if now < value.deadline + 60}
+            window = self.windows.setdefault(origin, _RateLimitWindow(until))
+            window.deadline = max(window.deadline, until)
+
+    def admit(self, url, now, *, preferred, worker):
+        origin = self.origin(url)
+        with self.lock:
+            window = self.windows.get(origin)
+            if window is None:
+                return True
+            if now >= window.deadline + 60:
+                del self.windows[origin]
+                return True
+            # Do not keep retired/abandoned workers in the queue or retain a
+            # worker's cache. An idle ticket expires even without destruction.
+            for ref, seen in list(window.waiting.items()):
+                candidate = ref()
+                if candidate is None or candidate.stop.is_set() or now - seen > 10:
+                    del window.waiting[ref]
+            ticket = weakref.ref(worker)
+            window.waiting[ticket] = now
+            # Existing playback gets the first opportunity; then rotate FIFO
+            # across live waiters even when a particular account keeps failing.
+            grace = 3 if window.first_probe and not preferred else 0
+            if now < max(window.deadline + grace, window.next_probe):
+                return False
+            if not (window.first_probe and preferred) and next(iter(window.waiting)) != ticket:
+                return False
+            del window.waiting[ticket]
+            window.first_probe = False
+            window.next_probe = now + 2.0
+            return True
+
+
+_RATE_LIMITS = ManifestRateLimits()
+
+
+def _retry_after_seconds(exc, wall_time):
+    value = exc.headers.get('Retry-After') if exc.headers else None
+    if not value:
+        return 0.0
+    try:
+        value = value.strip()
+        if value.isascii() and value.isdecimal():
+            seconds = float(value)
+            if math.isfinite(seconds):
+                return seconds
+        else:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is not None:
+                return max(0.0, date.timestamp() - wall_time)
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        pass
+    return 0.0
+
+
 class Gateway:
     def __init__(self, url: str, delay: float = 45, timeout: float = 12,
                  poll: float = 2, max_bytes: int = 128 * 1024 * 1024,
@@ -151,7 +246,9 @@ class Gateway:
                  fast_start: bool = False,
                  on_event: Callable[[str, str, float | None], None] | None = None,
                  require_startup_reserve: bool = False, upstream_slots=None,
-                 verify_sequence_restarts: bool = False):
+                 verify_sequence_restarts: bool = False, standby: bool = False):
+        self.standby = standby
+        self.rate_limit_streak = 0
         self.upstream_slots = upstream_slots
         self._url = url
         self.source_refresher = source_refresher
@@ -298,6 +395,19 @@ class Gateway:
             # cycle() handles large upstream sequence resets before caching.
             return True
 
+    def _defer_rate_limit(self, exc):
+        if not isinstance(exc, urllib.error.HTTPError) or exc.code != 429:
+            return False
+        now = time.monotonic()
+        with self.lock:
+            self.rate_limit_streak += 1
+            delay = min(60.0, 10.0 * 2 ** min(self.rate_limit_streak - 1, 3))
+            delay = max(delay, _retry_after_seconds(exc, time.time()))
+            self.manifest_backoff_until = max(self.manifest_backoff_until, now + delay)
+            until = self.manifest_backoff_until
+        _RATE_LIMITS.defer(self._url, until, now)
+        return True
+
     def record_upstream_failure(self, kind: str, exc: Exception,
                                 sequence: int | None = None) -> None:
         """Count a sanitized upstream HTTP/segment failure, without URL leakage."""
@@ -323,16 +433,28 @@ class Gateway:
 
     def _upstream(self, fetch, *args):
         slots = self.upstream_slots
-        if slots is None:
-            return fetch(*args)
-        if not slots.acquire(stop=self.stop):
+        if slots is not None and not slots.acquire(stop=self.stop):
             raise _WorkerStopped()
         try:
-            if self.stop.is_set():
+            if slots is not None and self.stop.is_set():
                 raise _WorkerStopped()
-            return fetch(*args)
+            if fetch is media_manifest:
+                # Decide *after* admission to the existing request gate. A
+                # queued worker must see any 429 from the previous holder.
+                with self.lock:
+                    serving = self._adaptive_cursor is not None or (not self.standby and bool(self.cache))
+                    healthy = serving and self.rate_limit_streak == 0 and self.manifest_failure_streak == 0
+                if not healthy and not _RATE_LIMITS.admit(self._url, time.monotonic(), preferred=serving, worker=self):
+                    raise _ProviderCooldown()
+            try:
+                return fetch(*args)
+            except urllib.error.HTTPError as exc:
+                # Publish the limit before releasing the request permit.
+                self._defer_rate_limit(exc)
+                raise
         finally:
-            slots.release()
+            if slots is not None:
+                slots.release()
 
     def _read_segment(self, url):
         start = time.monotonic()
@@ -520,7 +642,8 @@ class Gateway:
                 self._expire_previous_epoch(time.monotonic())
         # 404/502 bursts used to poll a broken provider manifest every 2 sec.
         # Bound retries while still checking regularly for a recovered feed.
-        if time.monotonic() < self.manifest_backoff_until:
+        now = time.monotonic()
+        if now < self.manifest_backoff_until:
             return
         try:
             body, base = self._upstream(media_manifest, self._url, self.timeout)
@@ -570,6 +693,8 @@ class Gateway:
                         self.segment_failure_streak += 1
                         failures = self.segment_failure_streak
                     code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+                    if code == 429:
+                        return  # Do not keep downloading the batch after 429.
                     # A valid manifest with expired segment URLs can also
                     # indicate the provider has rotated the channel stream.
                     if failures >= 2 and code in (404, 500, 502, 503, 504):
@@ -599,9 +724,15 @@ class Gateway:
                     self._evict()
                 if is_slow:
                     self._notify_event("segment_slow", "SEGMENT_DOWNLOAD_SLOW", round(duration, 2))
+            if consecutive_misses == 0:
+                with self.lock:
+                    self.rate_limit_streak = 0
+        except _ProviderCooldown:
+            return
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.IncompleteRead) as exc:
             self.record_upstream_failure('MANIFEST', exc)
             code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+            limited = code == 429
             # Retry transport failures too; invalid HLS parsing should not
             # cause a tight loop of requests to a broken endpoint.
             with self.lock:
@@ -610,7 +741,7 @@ class Gateway:
                     self.consecutive_manifest_404 + 1 if code == 404 else 0
                 )
                 streak = self.manifest_failure_streak
-                if streak >= 2:
+                if streak >= 2 and not limited:
                     # Keep recovery responsive for live viewers. Long 20-60s
                     # backoffs amplified brief provider outages into freezes.
                     delay = min(6.0, 2.0 * (2 ** min(streak - 2, 2)))
